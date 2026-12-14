@@ -446,6 +446,7 @@ function recycle_bin_sales_config($type) {
                 'sales_outstock_items' => ['where' => 'outstock_id=?', 'fk' => 'outstock_id'],
                 // 收款变更日志随单据物理删除，快照必须留住，否则恢复后收款历史凭空消失
                 'sales_outstock_paylogs' => ['where' => 'outstock_id=?', 'fk' => 'outstock_id'],
+                'doc_fees'          => ['where' => "doc_type='outstock' AND doc_id=?", 'fk' => 'doc_id'],
             ],
         ],
     ];

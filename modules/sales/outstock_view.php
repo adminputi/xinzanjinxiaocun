@@ -609,6 +609,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'hard_de
         $rbId = recycle_bin_capture_outstock($pdo, $id, 'outstock_view.php:hard_delete');
         $pdo->prepare("DELETE FROM sales_outstock_items WHERE outstock_id=?")->execute([$id]);
         try { $pdo->prepare("DELETE FROM sales_outstock_paylogs WHERE outstock_id=?")->execute([$id]); } catch (Exception $e) {}
+        $pdo->prepare("DELETE FROM doc_fees WHERE doc_type='outstock' AND doc_id=?")->execute([$id]);
         $pdo->prepare("DELETE FROM sales_outstocks WHERE id=?")->execute([$id]);
         recycle_bin_record_sales_post_delete($pdo, $rbId, 'sales_outstock');
         add_log(get_user_id(), 'delete', 'sales_outstock', "彻底删除已撤销出库单: {$outstock['bill_no']}(ID:$id)（已入回收站 #$rbId）");

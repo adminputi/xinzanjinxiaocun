@@ -129,6 +129,7 @@ function contract_action($pdo, $action, $cid, $isAdmin) {
         try {
             // 快照要含盖章扫描件与来源报价单删除前的状态（draft/contract_id=NULL 是删除后才写入的）
             $rbId = recycle_bin_capture_contract($pdo, $cid, 'contract.php:delete');
+            $pdo->prepare("DELETE FROM doc_fees WHERE doc_type='contract' AND doc_id=?")->execute([$cid]);
             $pdo->prepare("DELETE FROM sales_contracts WHERE id=?")->execute([$cid]);
             // 解绑来源报价单，使其可再次转合同或转订单
             $pdo->prepare("UPDATE sales_quotes SET status='draft', contract_id=NULL WHERE id=? AND contract_id=?")

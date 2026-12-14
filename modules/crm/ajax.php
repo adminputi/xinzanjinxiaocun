@@ -326,9 +326,27 @@ if ($action === 'link_order') {
     $customerId = intval($_POST['customer_id'] ?? 0);
     $orderId = intval($_POST['order_id'] ?? 0);
     if (!$customerId || !$orderId) json_response(false, '参数错误');
-    $pdo->prepare("UPDATE sales_orders SET customer_id=? WHERE id=?")->execute([$customerId, $orderId]);
-    add_log(get_user_id(), 'link_order', 'crm', "关联订单: customer_id={$customerId}, order_id={$orderId}");
-    json_response(true, '订单已关联');
+    $pdo->beginTransaction();
+    try {
+        $st = $pdo->prepare("SELECT customer_id FROM sales_orders WHERE id=? FOR UPDATE");
+        $st->execute([$orderId]);
+        $oldCustomerId = $st->fetchColumn();
+        if ($oldCustomerId === false) throw new Exception('订单不存在');
+        $oldCustomerId = intval($oldCustomerId);
+
+        $pdo->prepare("UPDATE sales_orders SET customer_id=? WHERE id=?")->execute([$customerId, $orderId]);
+        // 只迁移「挂在该订单上」的收款核销行；不动 order_id=0 的预收款池，也不改收款单主表历史。
+        $pdo->prepare("UPDATE receipt_allocations SET customer_id=? WHERE order_id=? AND customer_id<>?")
+            ->execute([$customerId, $orderId, $oldCustomerId]);
+
+        add_log(get_user_id(), 'link_order', 'crm',
+            "关联订单: order_id={$orderId}, customer_id={$oldCustomerId} → {$customerId}（收款核销归属已同步）");
+        $pdo->commit();
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        json_response(false, '关联失败：' . $e->getMessage());
+    }
+    json_response(true, '订单已关联，收款核销归属已同步');
 }
 
 // ========== 搜索待关联订单 ==========

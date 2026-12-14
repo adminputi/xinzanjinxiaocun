@@ -8,7 +8,7 @@
  * 注意：README.md、CHANGELOG.md 里的版本号属于文档正文，仍需手动同步
  */
 if (!defined('APP_VERSION')) {
-    define('APP_VERSION', 'V1.4.2');
+    define('APP_VERSION', 'V1.4.3');
 }
 
 // 单次导出行数上限：超过就要求缩小筛选条件，避免 fetchAll 撑爆内存/拖死数据库
@@ -2705,8 +2705,9 @@ function sync_order_received($orderId) {
     if ($total > 0 && $received >= $total - 0.01) {
         $newStatus = 'paid_full';
     } elseif ($received > 0) {
-        // 已付全款不会因为部分红冲被降级，避免状态抖动
-        $newStatus = ($oldStatus === 'paid_full') ? 'paid_full' : 'paid_deposit';
+        // 部分退款/红冲后按实际已收降级：原「粘性 paid_full」会让 received 已减少但状态仍显示全款。
+        // 与 outstock_view.php 的状态推断口径一致；折让/预收款/作废仍走同一 SUM 口径。
+        $newStatus = 'paid_deposit';
     } else {
         $newStatus = 'unpaid';
     }

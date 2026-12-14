@@ -16,18 +16,22 @@ $error = '';
 
 // 初始化分类定义
 $categories = [
-    'products'       => ['name' => '商品初始化',        'icon' => 'box',           'tables' => ['products', 'product_categories', 'units'], 'reinsert' => true],
+    'products'       => ['name' => '商品初始化',        'icon' => 'box',           'tables' => ['products', 'product_categories', 'units', 'product_images'], 'reinsert' => true],
     'warehouses'     => ['name' => '仓库初始化',        'icon' => 'warehouse',      'tables' => ['warehouses'], 'reinsert' => true],
     'inventory'      => ['name' => '仓库数据初始化',    'icon' => 'database',       'tables' => ['inventory', 'inventory_logs']],
     // 员工表已废除，改用 users 表管理所有业务人员
     'suppliers'      => ['name' => '供应商初始化',      'icon' => 'truck',          'tables' => ['suppliers']],
-    'customers'      => ['name' => '客户初始化',        'icon' => 'users',          'tables' => ['customers']],
+    'customers'      => ['name' => '客户初始化',        'icon' => 'users',          'tables' => ['customers', 'customer_followups', 'customer_transfer_logs', 'user_customer_flags']],
     'purchase'       => ['name' => '采购记录清空',      'icon' => 'shopping-cart',  'tables' => ['purchase_orders', 'purchase_order_items', 'purchase_instocks', 'purchase_instock_items', 'purchase_returns', 'purchase_return_items']],
-    'sales'          => ['name' => '销售记录清空',      'icon' => 'shopping-bag',   'tables' => ['sales_orders', 'sales_order_items', 'sales_outstocks', 'sales_outstock_items', 'sales_returns', 'sales_return_items']],
+    // 销售族补齐：报价、合同、费用明细、出库收款日志都要随初始化一起清空；第一张表仍作为页面计数表
+    'sales'          => ['name' => '销售记录清空',      'icon' => 'shopping-bag',   'tables' => ['sales_orders', 'sales_order_items', 'sales_outstocks', 'sales_outstock_items', 'sales_outstock_paylogs', 'sales_returns', 'sales_return_items', 'sales_quotes', 'sales_quote_items', 'sales_contracts', 'doc_fees']],
     'transfer'       => ['name' => '库存调拨清空',      'icon' => 'refresh-cw',     'tables' => ['transfers', 'transfer_items']],
     'check'          => ['name' => '盘点记录清空',      'icon' => 'clipboard',      'tables' => ['check_orders', 'check_items']],
     'loss'           => ['name' => '库存调整清空',      'icon' => 'alert-triangle', 'tables' => ['loss_orders', 'loss_items']],
-    'finance'        => ['name' => '财务记录清空',      'icon' => 'dollar-sign',    'tables' => ['receipts', 'payments']],
+    // 财务族补齐：核销明细、折让申请、付款核销明细必须跟着主表清空
+    'finance'        => ['name' => '财务记录清空',      'icon' => 'dollar-sign',    'tables' => ['receipts', 'receipt_allocations', 'receipt_rebate_applies', 'payments', 'payment_allocations']],
+    // 售后追踪族：主表 + 明细 + 流程 + 售后记录
+    'after_sales'    => ['name' => '售后追踪清空',      'icon' => 'qrcode',         'tables' => ['tracking_codes', 'tracking_code_items', 'tracking_processes', 'tracking_after_sales']],
     'logs'           => ['name' => '操作日志清空',      'icon' => 'file-text',      'tables' => ['operation_logs']],
     // 回收站必须随系统初始化一起清空，否则 TRUNCATE 重置自增 ID 后旧快照会挂到新数据上
     'recycle'        => ['name' => '回收站清空',        'icon' => 'trash',          'tables' => ['recycle_bin']],

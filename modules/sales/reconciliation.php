@@ -25,11 +25,14 @@ if ($summaries) {
     $ids = array_column($summaries, 'id');
     $idsStr = implode(',', array_map('intval', $ids));
     if ($idsStr) {
-        $outstockStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as outstock_total FROM sales_outstocks WHERE customer_id IN ($idsStr) AND outstock_date BETWEEN ? AND ? AND status='confirmed'" . ($seeAllRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
+        // 行集合已由 $idsStr 限定为「有权限看到的客户」（owner-only），不再额外按制单人过滤，
+        // 否则本人客户由他人代建的出库/退货会显示 0，和同一行的应收自相矛盾。
+        // 出库总额按方案C排除抵账出库（biz_type='barter'），与看板/销售排名一致；应收仍包含抵账订单。
+        $outstockStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as outstock_total FROM sales_outstocks WHERE customer_id IN ($idsStr) AND outstock_date BETWEEN ? AND ? AND status='confirmed' AND biz_type='normal' GROUP BY customer_id");
         $outstockStmt->execute([$dateFrom, $dateTo]);
         foreach ($outstockStmt as $row) { $outstockData[$row['customer_id']] = $row['outstock_total']; }
 
-        $returnStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as return_total FROM sales_returns WHERE customer_id IN ($idsStr) AND return_date BETWEEN ? AND ? AND status='confirmed'" . ($seeAllRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
+        $returnStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as return_total FROM sales_returns WHERE customer_id IN ($idsStr) AND return_date BETWEEN ? AND ? AND status='confirmed' GROUP BY customer_id");
         $returnStmt->execute([$dateFrom, $dateTo]);
         foreach ($returnStmt as $row) { $returnData[$row['customer_id']] = $row['return_total']; }
     }
