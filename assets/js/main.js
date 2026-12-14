@@ -368,13 +368,17 @@
     // 弹窗控制
     window.openModal = function(id) {
         const modal = document.getElementById(id);
-        if (modal) {
-            modal.classList.add('show');
-            document.body.style.overflow = 'hidden';
-            // 焦点第一个input
-            const firstInput = modal.querySelector('input:not([type=hidden])');
-            if (firstInput) setTimeout(function() { firstInput.focus(); }, 100);
+        if (!modal) {
+            // 不再静默失败（2026-11-14 编辑资料弹窗事故：节点被 AJAX 导航删掉后点击毫无反应，
+            // 只能靠猜）。找不到节点至少在控制台留下痕迹，F12 一眼可见
+            console.warn('[openModal] 弹窗节点不存在: #' + id + '（可能已被 AJAX 导航移除）');
+            return;
         }
+        modal.classList.add('show');
+        document.body.style.overflow = 'hidden';
+        // 焦点第一个input
+        const firstInput = modal.querySelector('input:not([type=hidden])');
+        if (firstInput) setTimeout(function() { firstInput.focus(); }, 100);
     };
 
     window.closeModal = function(id) {

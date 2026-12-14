@@ -39,6 +39,16 @@ if (!$product) {
     exit;
 }
 
+// 价格按权限下发（2026-11-25）：p.* 会带出 purchase_price/sale_price，
+// 不剔除的话无权限角色 F12 就能看到——JSON 必须在服务端处理，不能只靠前端隐藏列。
+// stock_value（库存金额）= 采购价 × 数量，属于采购价的衍生信息，一并管控
+if (!can_view_purchase_price()) {
+    unset($product['purchase_price'], $product['stock_value']);
+}
+if (!can_view_sale_price()) {
+    unset($product['sale_price']);
+}
+
 // 商品图片
 $stmt = $pdo->prepare("SELECT * FROM product_images WHERE product_id=? ORDER BY sort_order, id");
 $stmt->execute([$productId]);

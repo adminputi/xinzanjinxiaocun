@@ -75,23 +75,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
     <div class="card-body">
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-bottom:20px;">
-            <div><strong>客户：</strong><?= htmlspecialchars($order['customer_name']?:'-') ?></div>
+            <div><strong>客户：</strong><?= customer_link($order['customer_id'] ?? 0, $order['customer_name']) ?></div>
             <div><strong>仓库：</strong><?= htmlspecialchars($order['warehouse_name']?:'-') ?></div>
             <div><strong>退货日期：</strong><?= $order['return_date'] ?></div>
             <div><strong>创建时间：</strong><?= $order['created_at'] ?></div>
             <div><strong>制单人：</strong><?= htmlspecialchars($order['user_id']?(get_user_name()):'系统') ?></div>
         </div>
         <div class="table-container"><table>
-            <thead><tr><th>#</th><th>SKU</th><th>商品名称</th><th>规格</th><th>单位</th><th>数量</th><th>单价</th><th>金额</th></tr></thead>
+            <thead><tr><th>#</th><th>SKU</th><th>商品名称</th><th>规格</th><th>单位</th><th>数量</th><th><?= floatval($order['tax_rate'] ?? 0) > 0 ? '含税单价' : '单价' ?></th><th>金额</th></tr></thead>
             <tbody>
                 <?php $i=1; foreach($items as $item): ?>
-                <tr><td><?=$i++?></td><td><?=$item['sku']?></td><td><?=htmlspecialchars($item['product_name'])?></td><td><?=$item['spec']?:'-'?></td><td><?=$item['unit_name']?:'-'?></td><td><?=$item['quantity']?></td><td>¥<?=format_money($item['price'])?></td><td>¥<?=format_money($item['amount'])?></td></tr>
+                <tr><td><?=$i++?></td><td><?=$item['sku']?></td><td><?=htmlspecialchars($item['product_name'])?></td><td><?=$item['spec']?:'-'?></td><td><?=$item['unit_name']?:'-'?></td><td><?=$item['quantity']?></td><td>¥<?=format_money(floatval($order['tax_rate'] ?? 0) > 0 ? calc_tax_row_amount(floatval($item['price']), 1, floatval($order['tax_rate']), intval($order['tax_mode'] ?? 1)) : $item['price'])?></td><td>¥<?=format_money($item['amount'])?></td></tr>
                 <?php endforeach; ?>
                 <?php if (empty($items)): ?>
                 <tr><td colspan="8"><div class="empty-state"><p>暂无明细数据</p></div></td></tr>
                 <?php endif; ?>
             </tbody>
-            <tfoot><tr><td colspan="7" class="text-right"><strong>合计：</strong></td><td><strong>¥<?= format_money($order['total_amount']) ?></strong></td></tr></tfoot>
+            <?php // 与出库单详情页口径一致：含税时标注税率。这时明细里「数量×单价」不等于「金额」
+                  // 列（金额是价税合计），不明示容易被当成算错了 ?>
+            <tfoot><tr><td colspan="7" class="text-right"><strong>合计<?= floatval($order['tax_rate'] ?? 0) > 0 ? '（含' . floatval($order['tax_rate']) . '%税）' : '' ?>：</strong></td><td><strong>¥<?= format_money($order['total_amount']) ?></strong></td></tr></tfoot>
         </table></div>
         <?php if ($order['remark']): ?><div class="mt-2"><strong>备注：</strong><?= nl2br(htmlspecialchars($order['remark'])) ?></div><?php endif; ?>
     </div>

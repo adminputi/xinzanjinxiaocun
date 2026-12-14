@@ -78,12 +78,14 @@ CREATE TABLE IF NOT EXISTS `products` (
     `image` VARCHAR(255) DEFAULT '',
     `remark` TEXT,
     `description` TEXT COMMENT '商品描述（用于产品项目方案单打印）',
+    `sort_order` INT NOT NULL DEFAULT 0 COMMENT '排序号（全表连续，越小越靠前；不打印不导出）',
     `status` TINYINT DEFAULT 1,
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX `idx_category` (`category_id`),
     INDEX `idx_sku` (`sku`),
-    INDEX `idx_name` (`name`)
+    INDEX `idx_name` (`name`),
+    INDEX `idx_sort_order` (`sort_order`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 商品图片表
@@ -158,7 +160,8 @@ CREATE TABLE IF NOT EXISTS `customers` (
     INDEX `idx_owner` (`owner_id`),
     INDEX `idx_pool` (`in_pool`),
     INDEX `idx_follow` (`last_followed_at`),
-    INDEX `idx_phone` (`phone`)
+    INDEX `idx_phone` (`phone`),
+    INDEX `idx_status_created` (`status`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 库存表
@@ -167,6 +170,7 @@ CREATE TABLE IF NOT EXISTS `inventory` (
     `product_id` INT NOT NULL,
     `warehouse_id` INT NOT NULL,
     `quantity` DECIMAL(12,2) DEFAULT 0,
+    `avg_cost` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '移动加权平均成本',
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY `uk_product_warehouse` (`product_id`, `warehouse_id`),
@@ -201,6 +205,7 @@ CREATE TABLE IF NOT EXISTS `purchase_orders` (
     `warehouse_id` INT DEFAULT 0,
     `total_amount` DECIMAL(12,2) DEFAULT 0,
     `paid_amount` DECIMAL(12,2) DEFAULT 0 COMMENT '已付金额',
+    `pay_status` VARCHAR(20) NOT NULL DEFAULT 'unpaid' COMMENT '付款状态：unpaid/partial/paid',
     `status` ENUM('draft','confirmed','received','partial','completed','cancelled') DEFAULT 'draft',
     `order_date` DATE DEFAULT NULL,
     `expected_date` DATE DEFAULT NULL,
@@ -244,7 +249,8 @@ CREATE TABLE IF NOT EXISTS `purchase_instocks` (
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX `idx_supplier` (`supplier_id`),
     INDEX `idx_order` (`order_id`),
-    INDEX `idx_date` (`instock_date`)
+    INDEX `idx_date` (`instock_date`),
+    INDEX `idx_status_date` (`status`, `instock_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 采购入库明细
@@ -299,7 +305,18 @@ CREATE TABLE IF NOT EXISTS `sales_quotes` (
     `order_id` INT DEFAULT NULL COMMENT '关联的销售订单ID',
     `contract_id` INT DEFAULT NULL COMMENT '转出的销售合同ID',
     `quote_date` DATE DEFAULT NULL,
+    `has_rental` TINYINT NOT NULL DEFAULT 0 COMMENT '是否带出租：1=明细显示押金列',
+    `has_purchase` TINYINT NOT NULL DEFAULT 0 COMMENT '是否带采购：1=明细显示采购价/采购金额列（内部参考，不打印）',
+    `tax_rate` DECIMAL(5,2) NOT NULL DEFAULT 0 COMMENT '税率%，0=不含税；行金额按 tax_mode 换算',
+    `tax_mode` TINYINT NOT NULL DEFAULT 1 COMMENT '税额算法：1=价外税 ×(1+税率) 2=价内税 ÷(1−税率)',
+    `fee_tax` TINYINT NOT NULL DEFAULT 0 COMMENT '费用明细是否计税：1=费用按单据税率/算法算含税并入税额，0=含税原值直加（老单据默认）',
+    `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '整单优惠（正数=减免额，只减商品部分）',
+    `discount_reason` VARCHAR(100) DEFAULT '' COMMENT '优惠原因',
+    `fee_print_mode` TINYINT NOT NULL DEFAULT 1 COMMENT '费用打印方式：1=逐项 0=合计一行',
     `employee_id` INT DEFAULT 0 COMMENT '业务员',
+    `site_condition` TEXT COMMENT '场地情况（业务员自由填写，仅系统内显示，不进打印/导出）',
+    `print_tpl_id` INT DEFAULT NULL COMMENT '打印/导出PDF使用的模板ID（NULL=按默认规则取）',
+    `sign_preset_id` INT DEFAULT NULL COMMENT '乙方主体预设ID（NULL=默认预设，再回落系统设置）',
     `remark` TEXT,
     `user_id` INT DEFAULT 0,
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -307,6 +324,7 @@ CREATE TABLE IF NOT EXISTS `sales_quotes` (
     INDEX `idx_customer` (`customer_id`),
     INDEX `idx_status` (`status`),
     INDEX `idx_user` (`user_id`),
+    INDEX `idx_quote_date` (`quote_date`),
     INDEX `idx_order` (`order_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -318,6 +336,8 @@ CREATE TABLE IF NOT EXISTS `sales_quote_items` (
     `quantity` DECIMAL(12,2) DEFAULT 0,
     `price` DECIMAL(12,2) DEFAULT 0,
     `amount` DECIMAL(12,2) DEFAULT 0,
+    `deposit_price` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '单位押金，单独列示，不计入 amount 与总金额',
+    `purchase_price` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '单位采购价快照（带出商品档案，只读，仅内部参考不打印）',
     `remark` VARCHAR(500) DEFAULT NULL COMMENT '行备注',
     INDEX `idx_quote` (`quote_id`),
     INDEX `idx_product` (`product_id`)
@@ -331,13 +351,22 @@ CREATE TABLE IF NOT EXISTS `sales_orders` (
     `warehouse_id` INT DEFAULT 0,
     `total_amount` DECIMAL(12,2) DEFAULT 0,
     `received_amount` DECIMAL(12,2) DEFAULT 0 COMMENT '已收金额',
+    `pay_status` VARCHAR(20) NOT NULL DEFAULT 'unpaid' COMMENT '收款状态：unpaid/partial/paid',
     `status` ENUM('draft','confirmed','shipped','partial','completed','cancelled') DEFAULT 'draft',
     `order_date` DATE DEFAULT NULL,
     `delivery_date` DATE DEFAULT NULL,
     `employee_id` INT DEFAULT 0 COMMENT '业务员',
+    `site_condition` TEXT COMMENT '场地情况（来自报价单，转单时带入）',
     `remark` TEXT,
     `cancel_reason` VARCHAR(500) DEFAULT NULL COMMENT '取消原因',
+    `has_rental` TINYINT NOT NULL DEFAULT 0 COMMENT '是否带出租：1=明细显示押金列（由来源报价单带入）',
+    `tax_rate` DECIMAL(5,2) NOT NULL DEFAULT 0 COMMENT '税率%，0=不含税；行金额按 tax_mode 换算',
+    `tax_mode` TINYINT NOT NULL DEFAULT 1 COMMENT '税额算法：1=价外税 ×(1+税率) 2=价内税 ÷(1−税率)，转单时继承来源报价单',
+    `fee_tax` TINYINT NOT NULL DEFAULT 0 COMMENT '费用明细是否计税：1=费用算含税并入税额，0=含税原值直加，转单时继承来源报价单',
+    `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '整单优惠（正数=减免额，只减商品部分）',
+    `discount_reason` VARCHAR(100) DEFAULT '' COMMENT '优惠原因',
     `contract_id` INT DEFAULT NULL COMMENT '来源销售合同ID',
+    `sign_preset_id` INT DEFAULT NULL COMMENT '出库主体预设ID（NULL=回落系统设置公司，报价转单时带入）',
     `user_id` INT DEFAULT 0,
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -355,6 +384,7 @@ CREATE TABLE IF NOT EXISTS `sales_order_items` (
     `price` DECIMAL(12,2) DEFAULT 0,
     `amount` DECIMAL(12,2) DEFAULT 0,
     `shipped_qty` DECIMAL(12,2) DEFAULT 0 COMMENT '已出库数量',
+    `deposit_price` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '单位押金，单独列示，不计入 amount 与总金额',
     `remark` VARCHAR(500) DEFAULT NULL COMMENT '行备注',
     INDEX `idx_order` (`order_id`),
     INDEX `idx_product` (`product_id`)
@@ -369,6 +399,8 @@ CREATE TABLE IF NOT EXISTS `sales_outstocks` (
     `warehouse_id` INT DEFAULT 0,
     `total_amount` DECIMAL(12,2) DEFAULT 0,
     `pay_status` ENUM('paid_full','paid_deposit','unpaid') DEFAULT 'unpaid' COMMENT '收款状态',
+    `pay_remark` TEXT COMMENT '收款备注',
+    `pay_updated_at` DATETIME DEFAULT NULL COMMENT '收款状态变更时间',
     `status` ENUM('draft','confirmed','cancelled') DEFAULT 'draft',
     `outstock_date` DATE DEFAULT NULL,
     `employee_id` INT DEFAULT 0,
@@ -376,13 +408,20 @@ CREATE TABLE IF NOT EXISTS `sales_outstocks` (
     `receiver_phone` VARCHAR(30) DEFAULT '' COMMENT '接货人电话',
     `salesperson_name` VARCHAR(50) DEFAULT '' COMMENT '业务员名称',
     `salesperson_phone` VARCHAR(30) DEFAULT '' COMMENT '业务员电话',
+    `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '整单优惠（正数=减免额，只减商品部分）',
+    `discount_reason` VARCHAR(100) DEFAULT '' COMMENT '优惠原因',
+    `tax_rate` DECIMAL(5,2) NOT NULL DEFAULT 0 COMMENT '税率%，0=不含税。出库金额为含税金额，与来源销售订单同口径',
+    `tax_mode` TINYINT NOT NULL DEFAULT 1 COMMENT '税额算法：1=价外税 ×(1+税率) 2=价内税 ÷(1−税率)，从订单出库时跟随订单',
+    `fee_tax` TINYINT NOT NULL DEFAULT 0 COMMENT '费用明细是否计税：1=费用算含税并入税额，0=含税原值直加，从订单出库时跟随订单',
+    `biz_type` VARCHAR(20) NOT NULL DEFAULT 'normal' COMMENT '业务类型：normal=正常销售 barter=抵账出库（不计销售额）',
     `remark` TEXT,
     `cancel_reason` VARCHAR(500) DEFAULT NULL COMMENT '撤销原因',
     `user_id` INT DEFAULT 0,
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX `idx_customer` (`customer_id`),
     INDEX `idx_order` (`order_id`),
-    INDEX `idx_date` (`outstock_date`)
+    INDEX `idx_date` (`outstock_date`),
+    INDEX `idx_status_date` (`status`, `outstock_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 销售出库明细
@@ -398,6 +437,32 @@ CREATE TABLE IF NOT EXISTS `sales_outstock_items` (
     INDEX `idx_product` (`product_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 费用项目（管理员可维护，仿 receipt_purposes：停用不删，历史单据仍显示原名）
+CREATE TABLE IF NOT EXISTS `fee_items` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `code` VARCHAR(20) NOT NULL COMMENT '费用代码',
+    `name` VARCHAR(50) NOT NULL COMMENT '显示名称',
+    `sort` INT NOT NULL DEFAULT 0 COMMENT '排序，小的在前',
+    `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1=启用 0=停用',
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY `uk_code` (`code`),
+    KEY `idx_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='费用项目（管理员可维护）';
+
+-- 单据费用明细（运费/安装费/调试费…）：不进商品明细，不影响库存
+CREATE TABLE IF NOT EXISTS `doc_fees` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `doc_type` VARCHAR(20) NOT NULL COMMENT '单据类型 quote/order/outstock/contract',
+    `doc_id` INT NOT NULL COMMENT '单据ID',
+    `fee_name` VARCHAR(50) NOT NULL COMMENT '费用名称快照',
+    `amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '金额（向客户收取，含税口径）',
+    `cost` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '实际成本（内部毛利核算用，选填）',
+    `remark` VARCHAR(200) DEFAULT '' COMMENT '备注',
+    `sort` INT NOT NULL DEFAULT 0 COMMENT '排序',
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    KEY `idx_doc` (`doc_type`, `doc_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='单据费用明细';
+
 -- 销售退货单
 CREATE TABLE IF NOT EXISTS `sales_returns` (
     `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -408,6 +473,8 @@ CREATE TABLE IF NOT EXISTS `sales_returns` (
     `status` ENUM('draft','confirmed','cancelled') DEFAULT 'draft',
     `return_date` DATE DEFAULT NULL,
     `employee_id` INT DEFAULT 0,
+    `tax_rate` DECIMAL(5,2) NOT NULL DEFAULT 0 COMMENT '税率%，0=不含税。退货金额为含税金额，与销售出库单同口径',
+    `tax_mode` TINYINT NOT NULL DEFAULT 1 COMMENT '税额算法：1=价外税 ×(1+税率) 2=价内税 ÷(1−税率)，需与原出库单同口径',
     `remark` TEXT,
     `cancel_reason` VARCHAR(255) DEFAULT '' COMMENT '撤销原因',
     `user_id` INT DEFAULT 0,
@@ -505,6 +572,9 @@ CREATE TABLE IF NOT EXISTS `loss_items` (
     `loss_id` INT NOT NULL,
     `product_id` INT NOT NULL,
     `quantity` DECIMAL(12,2) DEFAULT 0,
+    `price` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '调整成本单价',
+    `target_qty` DECIMAL(12,2) DEFAULT NULL COMMENT '调整为该数量（NULL=按增减量处理）',
+    `actual_diff` DECIMAL(12,2) DEFAULT NULL COMMENT '确认时实际增减（正=加）',
     `amount` DECIMAL(12,2) DEFAULT 0 COMMENT '金额',
     `reason` VARCHAR(255) DEFAULT '',
     INDEX `idx_loss` (`loss_id`),
@@ -518,7 +588,13 @@ CREATE TABLE IF NOT EXISTS `receipts` (
     `customer_id` INT DEFAULT 0,
     `amount` DECIMAL(12,2) DEFAULT 0,
     `pay_method` ENUM('cash','bank','wechat','alipay','other') DEFAULT 'bank',
-    `receipt_date` DATE DEFAULT NULL,
+    `purpose` VARCHAR(20) NOT NULL DEFAULT '' COMMENT '收款用途：deposit=定金 balance=尾款 progress=进度款 other=其他',
+    `rebate_amount` DECIMAL(12,2) DEFAULT 0 COMMENT '返款折让合计（实收之外的核销部分，如客户回扣/返点）',
+    `rebate_reason` VARCHAR(200) DEFAULT '' COMMENT '返款折让理由',
+    `order_id` INT DEFAULT 0 COMMENT '关联订单ID',
+    `status` VARCHAR(20) NOT NULL DEFAULT 'confirmed' COMMENT 'confirmed=有效 cancelled=已作废',
+    `cancel_reason` VARCHAR(500) DEFAULT NULL COMMENT '作废原因',
+    `receipt_date` DATETIME DEFAULT NULL COMMENT '收款日期时间（精确到分），与 migration 的 receipts_receipt_date_datetime 保持一致',
     `related_bill_no` VARCHAR(100) DEFAULT '' COMMENT '关联单据',
     `remark` TEXT,
     `user_id` INT DEFAULT 0,
@@ -534,6 +610,9 @@ CREATE TABLE IF NOT EXISTS `payments` (
     `supplier_id` INT DEFAULT 0,
     `amount` DECIMAL(12,2) DEFAULT 0,
     `pay_method` ENUM('cash','bank','wechat','alipay','other') DEFAULT 'bank',
+    `order_id` INT DEFAULT 0 COMMENT '关联采购订单ID',
+    `status` VARCHAR(20) NOT NULL DEFAULT 'confirmed' COMMENT 'confirmed=有效 cancelled=已作废',
+    `cancel_reason` VARCHAR(500) DEFAULT NULL COMMENT '作废原因',
     `payment_date` DATE DEFAULT NULL,
     `related_bill_no` VARCHAR(100) DEFAULT '' COMMENT '关联单据',
     `remark` TEXT,
@@ -565,6 +644,7 @@ CREATE TABLE IF NOT EXISTS `customer_followups` (
     `follow_type` ENUM('电话','微信','面谈','拜访','短信','邮件','其他') DEFAULT '电话',
     `content` TEXT NOT NULL COMMENT '跟进内容',
     `attachment` VARCHAR(500) DEFAULT '' COMMENT '附件路径',
+    `attachment_name` VARCHAR(255) DEFAULT '' COMMENT '附件原始文件名',
     `next_follow_at` DATETIME DEFAULT NULL COMMENT '计划下次跟进时间',
     `result` ENUM('待跟进','有意向','已成交','无意向') DEFAULT '待跟进',
     `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -573,7 +653,8 @@ CREATE TABLE IF NOT EXISTS `customer_followups` (
     INDEX `idx_customer` (`customer_id`),
     INDEX `idx_user` (`user_id`),
     INDEX `idx_next` (`next_follow_at`),
-    INDEX `idx_created` (`created_at`)
+    INDEX `idx_created` (`created_at`),
+    INDEX `idx_created_customer` (`created_at`, `customer_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 客户转移记录
@@ -612,16 +693,33 @@ INSERT IGNORE INTO `system_settings` (`setting_key`, `setting_value`, `descripti
 ('captcha_enabled', '0', '登录验证码开关：1开启/0关闭'),
 ('crm_pool_days', '30', '公海自动回收天数：多久不跟进自动归入公海（0=关闭）'),
 ('crm_claim_hours', '72', '认领后未跟进强制回收小时数：认领后几小时内不写跟进强制放回公海（0=关闭）'),
-('crm_pool_last_check', '', '公海回收最后一次检查时间');
+('crm_pool_last_check', '', '公海回收最后一次检查时间'),
+-- 2026-11-12 全新安装修复：modules/system/settings.php 会直接读这些键，缺失时 PHP 8 抛
+-- 「Undefined array key」并把警告文本拼进 input 的 value 属性（授权服务器配置区曾显示乱码）。
+-- ⚠️ site_name 故意不预置：settings.php 用 `?? SITE_NAME` 回落到 install 时填写的常量，
+--    预置成空串会覆盖常量、页面显示为空
+('company_name', '', '公司名称（打印/导出抬头）'),
+('company_address', '', '公司地址（打印抬头）'),
+('company_phone', '', '公司电话（打印抬头）'),
+('low_stock_days', '30', '低库存预警天数'),
+('items_per_page', '20', '列表每页条数'),
+('timezone', 'Asia/Shanghai', '系统时区（PHP 时区标识符）'),
+('print_tracking_code', '1', '打印是否带溯源码：1开启/0关闭'),
+('allow_negative_stock', '0', '是否允许负库存：1允许/0禁止'),
+('auth_server_url', 'http://auth.92q.net/', '授权服务器地址'),
+('auth_api_key', '', '授权服务器 API Key'),
+('auth_api_secret', '', '授权服务器 API Secret');
 
 -- 插入默认角色
 INSERT IGNORE INTO `roles` (`id`, `name`, `description`, `permissions`) VALUES 
-(1, 'admin', '超级管理员', '["dashboard","master_data","product_view","product_category","warehouse_view","customer_view","supplier_view","purchase","purchase_order","purchase_instock","purchase_return","purchase_reconcile","sales","sales_order","sales_outstock","sales_return","sales_reconcile","print_template","inventory","inventory_view","inventory_log","transfer_manage","check_manage","loss_manage","finance","finance_arpay","finance_receive","finance_payment","finance_aging","report","report_sales","report_purchase","report_inventory","report_performance","report_io","system","system_users","system_roles","system_logs","system_settings","system_init","crm_customer_view","crm_customer_edit","crm_pool_claim","crm_pool_manage","crm_followup_view","crm_followup_add","crm_source_manage","crm_report","crm_setting"]'),
-(2, 'warehouse', '仓库人员', '["dashboard","inventory","inventory_view","inventory_log","transfer_manage","check_manage","loss_manage","product_view"]'),
-(3, 'purchase', '采购人员', '["dashboard","purchase","purchase_order","purchase_instock","purchase_return","purchase_reconcile","product_view","supplier_view"]'),
-(4, 'sales', '销售人员', '["dashboard","sales","sales_order","sales_return","sales_reconcile","product_view","customer_view","report_sales","crm_customer_view","crm_customer_edit","crm_pool_claim","crm_followup_view","crm_followup_add","crm_report"]'),
-(5, 'finance', '财务人员', '["dashboard","finance","finance_arpay","finance_receive","finance_payment","finance_aging","report","report_sales","report_purchase","report_inventory"]'),
-(6, 'viewer', '只读用户', '["dashboard","product_view","inventory_view","report_sales","report_purchase","report_inventory"]');
+-- admin：perm_code_list() 全集（鉴权时短路放行，此 JSON 仅兜底：防 admin 用户改绑其它角色时出现权限真空）
+(1, 'admin', '超级管理员', '["dashboard","master_data","product_view","product_edit","product_category","warehouse_view","customer_view","customer_edit","supplier_view","supplier_edit","warehouse_edit","purchase_order","purchase_instock","purchase_return","purchase_reconcile","sales_quote","sales_contract","sales_order","sales_outstock","sales_return","sales_reconcile","print_template","sales_outstock_create","sales_outstock_undo","sales_outstock_all","sales_receive","inventory_view","inventory_log","transfer_manage","check_manage","loss_manage","finance_arpay","finance_receive","finance_payment","finance_aging","report_sales","report_purchase","report_inventory","report_performance","report_io","system_users","system_roles","system_logs","system_settings","system_init","readonly","crm_customer_view","crm_customer_edit","crm_pool_claim","crm_pool_manage","crm_followup_view","crm_followup_add","crm_followup_edit","crm_source_manage","crm_report","crm_setting","tracking_view","tracking_edit","tracking_status","tracking_all","crm_view_all","sales_view_all"]'),
+(2, 'warehouse', '仓库人员', '["dashboard","inventory_view","inventory_log","transfer_manage","check_manage","loss_manage","product_view","sales_outstock_create","sales_outstock_all"]'),
+(3, 'purchase', '采购人员', '["dashboard","purchase_order","purchase_instock","purchase_return","purchase_reconcile","product_view","supplier_view"]'),
+(4, 'sales', '销售人员', '["dashboard","sales_order","sales_return","sales_reconcile","sales_quote","sales_contract","sales_receive","product_view","customer_view","report_sales","crm_customer_view","crm_customer_edit","crm_pool_claim","crm_followup_view","crm_followup_add","crm_report"]'),
+(5, 'finance', '财务人员', '["dashboard","finance_arpay","finance_receive","finance_payment","finance_aging","report_sales","report_purchase","report_inventory"]'),
+-- viewer：全部查看类权限码，配合 readonly（只读账号开关）= 能看一切、改不了任何东西
+(6, 'viewer', '只读用户', '["dashboard","product_view","warehouse_view","customer_view","supplier_view","sales_quote","sales_contract","sales_order","sales_outstock","sales_return","sales_reconcile","purchase_order","purchase_instock","purchase_return","purchase_reconcile","inventory_view","inventory_log","finance_arpay","finance_receive","finance_payment","finance_aging","report_sales","report_purchase","report_inventory","report_performance","report_io","system_logs","readonly"]');
 
 -- 打印默认模板
 INSERT IGNORE INTO `print_templates` (`name`, `type`, `content`, `is_default`) VALUES
@@ -786,6 +884,7 @@ CREATE TABLE IF NOT EXISTS `sales_contracts` (
     `id` INT AUTO_INCREMENT PRIMARY KEY,
     `contract_no` VARCHAR(100) NOT NULL UNIQUE COMMENT '合同编号 HT+日期+序号',
     `customer_id` INT NOT NULL DEFAULT 0 COMMENT '甲方（客户）',
+    `party_a_name` VARCHAR(200) DEFAULT '' COMMENT '甲方签约主体名称（企业客户默认公司名称，空=回落客户名称）',
     `quote_id` INT NOT NULL COMMENT '来源报价单，明细即附件',
     `template_id` INT DEFAULT NULL COMMENT '使用的合同模板 print_templates.id',
     `total_amount` DECIMAL(12,2) DEFAULT 0 COMMENT '合同总金额',
@@ -800,8 +899,6 @@ CREATE TABLE IF NOT EXISTS `sales_contracts` (
     `receiver_phone` VARCHAR(30) DEFAULT '' COMMENT '接货人电话',
     `warranty` VARCHAR(200) DEFAULT '' COMMENT '质保条款',
     `tax_note` VARCHAR(200) DEFAULT '' COMMENT '价格说明，如不含税不含运费',
-    `bank_name` VARCHAR(200) DEFAULT '' COMMENT '乙方开户行',
-    `bank_account` VARCHAR(100) DEFAULT '' COMMENT '乙方账号号码',
     `party_a_info` TEXT COMMENT '顶部甲方信息（默认联动客户，可改）',
     `party_b_info` TEXT COMMENT '顶部乙方信息（默认联动公司，可改）',
     `party_a_sign` TEXT COMMENT '甲方签章区文本（地址/联系人等合并，可换行）',
@@ -812,7 +909,7 @@ CREATE TABLE IF NOT EXISTS `sales_contracts` (
     `sign_date` DATE DEFAULT NULL COMMENT '签约日期',
     `effective_date` DATE DEFAULT NULL COMMENT '生效日期',
     `expiry_date` DATE DEFAULT NULL COMMENT '到期日期',
-    `attachment` VARCHAR(500) DEFAULT NULL COMMENT '盖章扫描件',
+    `attachment` TEXT DEFAULT NULL COMMENT '盖章扫描件（JSON数组：path/name/time，多文件）',
     `employee_id` INT DEFAULT 0 COMMENT '业务员',
     `remark` TEXT,
     `user_id` INT DEFAULT 0,
@@ -820,7 +917,8 @@ CREATE TABLE IF NOT EXISTS `sales_contracts` (
     `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX `idx_customer` (`customer_id`),
     INDEX `idx_status` (`status`),
-    INDEX `idx_quote` (`quote_id`)
+    INDEX `idx_quote` (`quote_id`),
+    INDEX `idx_sign_date` (`sign_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='销售合同';
 
 -- 合同付款方式表
@@ -840,3 +938,159 @@ CREATE TABLE IF NOT EXISTS `contract_payment_types` (
 INSERT IGNORE INTO `contract_payment_types` (`name`, `code`, `template`, `need_deposit`, `need_days`, `sort`, `status`) VALUES
 ('全款发货', 'full', '甲方应支付合同全款 ¥{total_amount}（大写：{total_amount_cn}）。全款到达乙方指定账户后 {prep_days} 个工作日内备货完毕并安排发货。', 0, 1, 1, 1),
 ('定金+余款', 'deposit', '合同签订后甲方支付定金 ¥{deposit_amount}（大写：{deposit_amount_cn}），乙方收款后合同生效并安排备货；发货前甲方支付合同余款 ¥{balance_amount}（大写：{balance_amount_cn}），乙方收到后安排发货。', 1, 0, 2, 1);
+
+-- ======================================================================
+-- 以下表原先只在 includes/migration.php 里创建（靠后台页面访问时自动迁移）。
+-- 全新安装若没触发迁移就会缺表，页面直接报「Table doesn't exist」（2026-11-12 盘点补全）。
+-- 建在这里后，全新安装 = schema.sql 即完整结构；迁移仍服务老库升级，幂等不冲突。
+-- ======================================================================
+
+-- 迁移记录表（run_migrations 也会建，这里预建避免并发首请求重复建表）
+CREATE TABLE IF NOT EXISTS `_migrations` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `migration_key` VARCHAR(100) NOT NULL UNIQUE,
+    `executed_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 销售出库单收款状态变更日志
+CREATE TABLE IF NOT EXISTS `sales_outstock_paylogs` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `outstock_id` INT NOT NULL,
+    `from_status` VARCHAR(20) DEFAULT '',
+    `to_status` VARCHAR(20) DEFAULT '',
+    `remark` TEXT,
+    `user_name` VARCHAR(50) DEFAULT '',
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX `idx_outstock` (`outstock_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 收款核销明细（一笔收款可核销多张订单，负数=退款红冲）
+CREATE TABLE IF NOT EXISTS `receipt_allocations` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `receipt_id` INT NOT NULL COMMENT '收款单ID',
+    `customer_id` INT NOT NULL DEFAULT 0 COMMENT '客户ID',
+    `order_id` INT NOT NULL DEFAULT 0 COMMENT '销售订单ID，0=未核销预收款',
+    `amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '核销金额，负数表示退款红冲',
+    `refund_of` INT NOT NULL DEFAULT 0 COMMENT '退款红冲指向的原核销行ID，0=原始核销行',
+    `remark` VARCHAR(500) DEFAULT '' COMMENT '备注',
+    `source` VARCHAR(20) NOT NULL DEFAULT 'cash' COMMENT 'cash=实收核销 rebate=返款折让',
+    `user_id` INT DEFAULT 0,
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX `idx_receipt` (`receipt_id`),
+    INDEX `idx_order` (`order_id`),
+    INDEX `idx_customer` (`customer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 返款折让申请（销售提交、管理员审批；批准时生成 amount=0 的 ZK 折让收款单承载核销）
+CREATE TABLE IF NOT EXISTS `receipt_rebate_applies` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `receipt_id` INT NOT NULL DEFAULT 0 COMMENT '来源收款单ID，0=独立申请',
+    `customer_id` INT NOT NULL DEFAULT 0 COMMENT '客户ID',
+    `order_id` INT NOT NULL DEFAULT 0 COMMENT '核销的订单ID',
+    `amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '申请折让金额',
+    `reason` VARCHAR(200) DEFAULT '' COMMENT '申请理由',
+    `status` VARCHAR(20) NOT NULL DEFAULT 'pending' COMMENT 'pending/approved/rejected',
+    `approve_amount` DECIMAL(12,2) DEFAULT 0 COMMENT '批准时最终金额',
+    `approve_reason` VARCHAR(200) DEFAULT '' COMMENT '批准时最终理由',
+    `approve_remark` VARCHAR(500) DEFAULT '' COMMENT '审批备注/驳回原因',
+    `rebate_receipt_id` INT NOT NULL DEFAULT 0 COMMENT '批准后生成的折让收款单ID',
+    `apply_user_id` INT DEFAULT 0,
+    `approve_user_id` INT DEFAULT 0,
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    `approved_at` DATETIME DEFAULT NULL,
+    INDEX `idx_status` (`status`),
+    INDEX `idx_order` (`order_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 付款核销明细（结构与收款核销对称）
+CREATE TABLE IF NOT EXISTS `payment_allocations` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `payment_id` INT NOT NULL COMMENT '付款单ID',
+    `supplier_id` INT NOT NULL DEFAULT 0 COMMENT '供应商ID',
+    `order_id` INT NOT NULL DEFAULT 0 COMMENT '采购订单ID，0=未核销预付款',
+    `amount` DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT '核销金额，负数表示退款红冲',
+    `remark` VARCHAR(500) DEFAULT '' COMMENT '备注',
+    `user_id` INT DEFAULT 0,
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX `idx_payment` (`payment_id`),
+    INDEX `idx_order` (`order_id`),
+    INDEX `idx_supplier` (`supplier_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 乙方主体预设（原「销售合同乙方签章预设」，2026-11-13 升级）：
+-- 一套预设两种取法——报价单只取 company_name/company_address（模板只有这两个占位符），
+-- 合同签章取 content 整块（含户名/账号/开户行，原样打印）
+CREATE TABLE IF NOT EXISTS `contract_sign_presets` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `name` VARCHAR(100) NOT NULL COMMENT '预设名称（下拉显示用）',
+    `company_name` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '报价单抬头：公司名称',
+    `company_address` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '报价单抬头：公司地址',
+    `content` TEXT COMMENT '乙方签章文本（整块，支持换行）',
+    `is_default` TINYINT NOT NULL DEFAULT 0 COMMENT '是否默认预设（新建合同时自动带出）',
+    `sort` INT NOT NULL DEFAULT 0,
+    `status` TINYINT NOT NULL DEFAULT 1,
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='乙方主体预设（报价抬头+合同签章）';
+
+-- 客户列表个人标记（置顶/标红，每人各自一套，不互相挤位置）
+CREATE TABLE IF NOT EXISTS `user_customer_flags` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `user_id` INT NOT NULL COMMENT '操作人(users.id)，标记只对本人生效',
+    `customer_id` INT NOT NULL COMMENT '客户ID',
+    `is_pinned` TINYINT NOT NULL DEFAULT 0 COMMENT '是否置顶',
+    `pinned_at` DATETIME DEFAULT NULL COMMENT '置顶时间，多个置顶之间按它排先后',
+    `is_marked` TINYINT NOT NULL DEFAULT 0 COMMENT '是否标红',
+    `marked_at` DATETIME DEFAULT NULL COMMENT '标红时间',
+    `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY `uk_user_customer` (`user_id`, `customer_id`),
+    KEY `idx_customer` (`customer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='客户列表个人标记（置顶/标红）';
+
+-- 收款用途字典（定金/尾款/进度款/全款/押金/其他，管理员可维护）
+CREATE TABLE IF NOT EXISTS `receipt_purposes` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `code` VARCHAR(20) NOT NULL COMMENT '用途代码，写入 receipts.purpose',
+    `name` VARCHAR(50) NOT NULL COMMENT '显示名称',
+    `sort` INT NOT NULL DEFAULT 0 COMMENT '排序，小的在前',
+    `status` TINYINT NOT NULL DEFAULT 1 COMMENT '1=启用 0=停用（停用不下拉，但历史记录仍能显示名称）',
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY `uk_code` (`code`),
+    KEY `idx_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='收款用途（管理员可维护）';
+
+-- 预置收款用途（INSERT IGNORE + uk_code：重复执行不覆盖管理员改过的名称）
+-- code=pledge 是押金，deliberately 不用 deposit（deposit 是「定金」，老数据已在用）
+INSERT IGNORE INTO `receipt_purposes` (`code`, `name`, `sort`, `status`) VALUES
+('deposit', '定金', 10, 1),
+('balance', '尾款', 20, 1),
+('progress', '进度款', 30, 1),
+('full', '全款', 40, 1),
+('pledge', '押金', 50, 1),
+('other', '其他', 90, 1);
+
+-- 业务回收站（2026-12-12）：删除时写快照，管理员按原 ID 恢复。
+-- 一期只注册 customer / followup；二期扩展报价/合同/订单/出库单，不改表结构。
+CREATE TABLE IF NOT EXISTS `recycle_bin` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `object_type` VARCHAR(40) NOT NULL COMMENT 'customer/followup（二期扩展销售单据）',
+    `object_id` INT NOT NULL COMMENT '原记录ID',
+    `object_title` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '列表显示标题',
+    `original_no` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '原客户编码/原单号，降级恢复时记录',
+    `snapshot_json` MEDIUMTEXT NOT NULL COMMENT '主表+子表+关联状态快照',
+    `file_manifest` TEXT COMMENT '附件隔离清单 JSON',
+    `deleted_by` INT NOT NULL DEFAULT 0,
+    `deleted_by_name` VARCHAR(50) NOT NULL DEFAULT '',
+    `deleted_at` DATETIME NOT NULL,
+    `source` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '删除入口',
+    `ip_address` VARCHAR(50) NOT NULL DEFAULT '',
+    `status` ENUM('pending','restored','purged') NOT NULL DEFAULT 'pending',
+    `active` TINYINT NULL DEFAULT 1 COMMENT '1=待恢复；恢复/清空后置 NULL（MySQL 唯一键忽略 NULL）',
+    `restored_by` INT DEFAULT NULL,
+    `restored_at` DATETIME DEFAULT NULL,
+    `restore_report` TEXT,
+    `purged_by` INT DEFAULT NULL,
+    `purged_at` DATETIME DEFAULT NULL,
+    UNIQUE KEY `uk_active` (`object_type`, `object_id`, `active`),
+    KEY `idx_status_time` (`status`, `deleted_at`),
+    KEY `idx_type` (`object_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='业务回收站';

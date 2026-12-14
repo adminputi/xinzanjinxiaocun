@@ -7,6 +7,7 @@ if (!isset($_SESSION['user_id'])) { http_response_code(403); echo json_encode(['
 
 $pdo = getDB();
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'add_customer') {
+    require_write_access();
     // 权限检查
     if (!check_permission('sales')) {
         header('Content-Type: application/json; charset=utf-8');

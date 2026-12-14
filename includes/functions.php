@@ -8,7 +8,12 @@
  * 注意：README.md、CHANGELOG.md 里的版本号属于文档正文，仍需手动同步
  */
 if (!defined('APP_VERSION')) {
-    define('APP_VERSION', 'V1.3.3');
+    define('APP_VERSION', 'V1.4.2');
+}
+
+// 单次导出行数上限：超过就要求缩小筛选条件，避免 fetchAll 撑爆内存/拖死数据库
+if (!defined('EXPORT_MAX_ROWS')) {
+    define('EXPORT_MAX_ROWS', 10000);
 }
 
 require_once __DIR__ . '/../config/database.php';
@@ -163,10 +168,39 @@ function csrf_field() {
 }
 
 /**
+ * 只读账号统一写守卫：所有自建 CSRF/上传校验入口都必须先调用它。
+ * 从 csrf_verify() 提取而来，避免“只有走 csrf_verify 的页面才拦只读”的漏洞。
+ */
+function require_write_access() {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') return true;
+    if (($_SESSION['user_role'] ?? '') === 'admin') return true;
+    if (!check_permission('readonly')) return true;
+
+    $roMsg = '只读账号禁止修改操作，如需修改请联系管理员调整角色权限';
+    $isAjaxRo = (($_POST['_ajax'] ?? '') === '1')
+        || strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest'
+        || stripos($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json') !== false;
+    if ($isAjaxRo) {
+        while (ob_get_level() > 0) { @ob_end_clean(); }
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => false, 'success' => false, 'msg' => $roMsg, 'message' => $roMsg], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    flash_set($roMsg, 'warning');
+    $roBack = (string)($_SERVER['REQUEST_URI'] ?? '');
+    if ($roBack === '') { $roBack = (string)($_SERVER['HTTP_REFERER'] ?? ''); }
+    $roBack = str_replace(["\r", "\n", "\0"], '', $roBack);
+    redirect($roBack !== '' ? $roBack : 'index.php');
+}
+
+/**
  * 验证 CSRF Token（POST 请求使用）
  */
 function csrf_verify() {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') return true;
+
+    require_write_access();
+
     $token = $_POST['_csrf_token'] ?? '';
     if (!csrf_is_valid($token)) {
         // 重新生成 token 防止重放
@@ -226,6 +260,7 @@ function upload_token() {
  */
 function upload_verify() {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') return true;
+    require_write_access();
     $token = $_POST['_upload_token'] ?? '';
     if (empty($_SESSION['upload_token']) || !hash_equals($_SESSION['upload_token'], $token)) {
         $_SESSION['upload_token'] = bin2hex(random_bytes(32));
@@ -490,6 +525,26 @@ function check_permission($permission) {
 }
 
 /**
+ * 客户名统一渲染（2026-11-06 口径）：
+ * 有 crm_customer_view 权限 → 输出链接跳客户详情（site_base_url 兼容子目录部署）；
+ * 无权限 / 无客户 → 降级纯文本（列表照常显示名字，详情页自己会拦归属）。
+ * 全站 15 处列表/详情客户名列共用，改口径只改这一处。
+ *
+ * @param int    $id   customers.id（<=0 视为无客户）
+ * @param string $name 客户名快照（列表里显示的值）
+ * @return string HTML
+ */
+function customer_link($id, $name) {
+    $name = trim((string)$name);
+    if ($name === '') $name = '-';
+    $id = intval($id);
+    if ($id <= 0 || !check_permission('crm_customer_view')) {
+        return htmlspecialchars($name);
+    }
+    return '<a href="' . site_base_url() . '/modules/crm/customer_detail.php?id=' . $id . '" style="color:var(--primary);">' . htmlspecialchars($name) . '</a>';
+}
+
+/**
  * 站点根的 web 路径（兼容部署在子目录的情况）
  *
  * 思路：SCRIPT_FILENAME 是脚本的物理路径，SCRIPT_NAME 是它的 web 路径，
@@ -529,6 +584,38 @@ function site_base_url() {
  */
 function site_url($path = '') {
     return site_base_url() . '/' . ltrim($path, '/');
+}
+
+/**
+ * 附件是否为可在浏览器直接预览的图片（2026-11-25）
+ * 与 header.php 里 JS 侧 isImagePath() 的扩展名清单保持一致
+ */
+function attachment_is_image($path) {
+    $ext = strtolower(pathinfo((string)$path, PATHINFO_EXTENSION));
+    return in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'], true);
+}
+
+/**
+ * 附件渲染统一入口（2026-11-25）：
+ *   图片 → 缩略图，点击页内灯箱放大查看（不再强制下载）；
+ *   其他文件 → 📎 下载链接（原行为）。
+ * $path 为站点根相对路径（如 uploads/xxx.jpg），用 site_url() 生成链接，任何页面层级通用。
+ * 缩略图直接用原图 + CSS 限高 + 懒加载，跟进附件量小不值得建缩略图体系。
+ * 配套：灯箱与 JS 版渲染函数 attachmentHtml() 在 header.php（动态拼接处用）。
+ */
+function attachment_html($path, $name = '') {
+    $path = trim((string)$path);
+    if ($path === '') { return ''; }
+    $name = trim((string)$name);
+    if ($name === '') { $name = basename($path); }
+    $url = htmlspecialchars(site_url($path), ENT_QUOTES, 'UTF-8');
+    $safeName = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+    if (attachment_is_image($path)) {
+        // 名字经 alt 传给灯箱（浏览器解码 HTML 实体后 this.alt 即原文），避免内联事件里的引号转义问题
+        return '<img src="' . $url . '" alt="' . $safeName . '" loading="lazy" class="attach-thumb"'
+             . ' title="点击查看大图" style="cursor:zoom-in" onclick="openLightbox(this.src, this.alt)">';
+    }
+    return '<a href="' . $url . '" target="_blank" download="' . $safeName . '">📎 ' . $safeName . '</a>';
 }
 
 /**
@@ -591,6 +678,14 @@ function perm_code_list() {
         'finance_arpay' => '应收应付', 'finance_receive' => '收款记录', 'finance_payment' => '付款记录', 'finance_aging' => '账龄分析',
         'report_sales' => '销售报表', 'report_purchase' => '采购报表', 'report_inventory' => '库存报表', 'report_performance' => '业绩报表', 'report_io' => '出入库汇总',
         'system_users' => '用户管理', 'system_roles' => '角色管理', 'system_logs' => '操作日志', 'system_settings' => '系统设置',
+        // 系统初始化会 TRUNCATE 业务表、不可回滚，默认仅管理员（与 tracking_status 同款）。
+        // 做成权限项而不是硬编码 admin：将来确需授权给别人时，在角色权限里勾一下即可，不用改代码
+        'system_init' => '系统初始化（清空业务数据，默认仅管理员）',
+
+        // 只读开关（2026-11-13）：不是某个页面的权限，而是角色级行为开关——
+        // 勾上后该角色所有查看类权限照常生效，但全站写操作（POST）被 csrf_verify() 统一拦截。
+        // 想做"只看不能改"的角色：勾齐各 *_view 查看码 + 本项即可
+        'readonly' => '只读账号（该角色禁止一切修改操作，仅保留查看）',
         'crm_customer_view' => 'CRM客户查看', 'crm_customer_edit' => 'CRM客户编辑', 'crm_pool_claim' => 'CRM公海认领',
         'crm_pool_manage' => 'CRM公海管理', 'crm_followup_view' => 'CRM跟进查看', 'crm_followup_add' => 'CRM跟进添加',
         'crm_followup_edit' => 'CRM跟进编辑',
@@ -603,7 +698,26 @@ function perm_code_list() {
         // 不勾的人默认只能看「归属自己的客户」的数据，勾了才是全公司 —— 主要影响首页看板
         'crm_view_all' => 'CRM数据查看全部（不受客户归属限制，默认仅管理员）',
         'sales_view_all' => '销售数据查看全部（不受客户归属限制，默认仅管理员）',
+        // 商品价格可见性（2026-11-25）：两个价格独立授权，管的是「商品管理」里的展示与导出。
+        // 不勾的角色进商品目录只看到分类/库存数量，价格列显示 —；导出表格同样不含该列。
+        // 单据（销售/采购/出库）上的价格不在本权限管辖内——开单需要价格是业务必需
+        'product_view_purchase_price' => '商品查看：采购价（商品列表/详情/导出，默认仅管理员）',
+        'product_view_sale_price' => '商品查看：销售价（商品列表/详情/导出，默认仅管理员）',
     ];
+}
+
+/**
+ * 商品价格可见性（2026-11-25）：admin 恒可见，其他角色按权限码勾选
+ */
+function can_view_purchase_price() {
+    if (!isset($_SESSION['user_id'])) { return false; }
+    if (($_SESSION['user_role'] ?? '') === 'admin') { return true; }
+    return check_permission('product_view_purchase_price');
+}
+function can_view_sale_price() {
+    if (!isset($_SESSION['user_id'])) { return false; }
+    if (($_SESSION['user_role'] ?? '') === 'admin') { return true; }
+    return check_permission('product_view_sale_price');
 }
 
 /**
@@ -613,6 +727,8 @@ function perm_code_list() {
  */
 function menu_perm_ok($perm) {
     if ($perm === '' || $perm === null) return true;
+    // 菜单级哨兵：不注册为权限码，只用于「仅管理员可见」的入口（如回收站）
+    if ($perm === 'admin') return get_user_role() === 'admin';
     if (!perm_is_licensed($perm)) return false;
     if ($perm === 'tracking_view') return check_tracking_perm(false);
     if ($perm === 'tracking_edit') return check_tracking_perm(true);
@@ -717,6 +833,54 @@ function owner_scope_where($seeAll, $alias = 'c') {
     if ($seeAll) return ['where' => '', 'params' => []];
     // 未分配归属的客户（owner_id 为 NULL）仅管理员可见，与 CRM/销售/追踪模块保持一致
     return ['where' => " AND $alias.owner_id = ?", 'params' => [get_user_id()]];
+}
+
+/**
+ * ===== 统一数据范围（2026-11-25）=====
+ * 此前各业务页的数据过滤各自为政：CRM/销售单据列表硬编码「非 admin 只看自己」，
+ * 「看全部」权限码（crm_view_all/sales_view_all）只接入了首页看板和追踪模块，
+ * 导致销售经理这类角色勾了权限码也无法在业务列表生效。
+ * 现在统一为：范围条件一律由 helper 生成，权限码成为唯一逃生门，杜绝 isAdmin 硬编码。
+ */
+
+/**
+ * CRM 数据范围条件：勾了 crm_view_all（或 admin）→ 不过滤；否则按客户归属
+ * （未分配归属的客户 owner_id=NULL 仅管理员可见）
+ */
+function crm_scope_where($seeAll = null, $alias = 'c') {
+    return owner_scope_where($seeAll === null ? check_crm_all() : $seeAll, $alias);
+}
+
+/**
+ * 销售单据数据范围条件：勾了 sales_view_all（或 admin）→ 不过滤；
+ * 否则「客户归属本人 OR 单据创建人本人」二选一。
+ * 口径与出库页一致——解决"管理员/库管代建的单，业务员看不到"的老问题
+ * （单据的 user_id 记代建人，客户归属才是业务员的）。
+ * 调用方需 JOIN 客户表：LEFT JOIN customers c ON c.id = {docAlias}.customer_id
+ */
+function sales_scope_where($seeAll = null, $docAlias = 'o', $custAlias = 'c') {
+    if ($seeAll === null) { $seeAll = check_sales_all(); }
+    if (!isset($_SESSION['user_id'])) return ['where' => ' AND 1=0', 'params' => []];
+    if ($seeAll) return ['where' => '', 'params' => []];
+    return ['where' => " AND ($custAlias.owner_id = ? OR $docAlias.user_id = ?)",
+            'params' => [get_user_id(), get_user_id()]];
+}
+
+/**
+ * 单条 CRM 客户归属校验（详情页/操作接口用，防绕过列表直接访问）
+ */
+function crm_customer_owner_ok($ownerId) {
+    if (check_crm_all()) return true;
+    return intval($ownerId) === intval(get_user_id());
+}
+
+/**
+ * 单条销售单据归属校验：客户归属本人 OR 单据创建人本人（与 sales_scope_where 同口径）
+ */
+function sales_doc_owner_ok($docUserId, $custOwnerId) {
+    if (check_sales_all()) return true;
+    $uid = intval(get_user_id());
+    return intval($docUserId) === $uid || intval($custOwnerId) === $uid;
 }
 
 /**
@@ -937,17 +1101,24 @@ function is_follow_due($nextFollowAt) {
 /**
  * 计划跟进的状态判定（跟进记录列表 / 客户详情时间线 / 首页待跟进 共用）
  *
- * 规则（2026-10-09 调整，解决「补了跟进还一直标红」）：
- * - 计划时间未到                → pending    未到期，正常显示
- * - 计划已过 + 之后没再跟进过    → overdue    红色「已逾期」
- * - 计划已过 + 之后补过跟进      → late_done  不标红，灰色标注「逾期X天后跟进 / 当天已跟进」
- * - 无计划时间、或已成交         → none       不显示任何标记
+ * 规则：
+ * - 计划时间未到              → pending  未到期，正常显示
+ * - 计划已过 + 之后没再跟进过  → overdue  红色「已逾期X天」
+ * - 计划已过 + 之后跟进过      → done     不标红，标注「提前X天跟进 / 当天已跟进 / 逾期X天后跟进」
+ * - 无计划时间、或已成交       → none     不显示任何标记
+ *
+ * ⚠️ 2026-10-21 修正「补了跟进还一直标红」：
+ * 旧版由调用方各自写子查询 `f2.created_at > f.next_follow_at`（**严格晚于计划时间点**），
+ * 于是「计划今天 09:00、业务员 08:30 就跟进过了」这种**提前跟进**被判成没跟进，一直标红逾期；
+ * 而同期 sql_follow_pending() 早已放宽成「之后有**任何**新跟进记录」，两套口径不一致 ——
+ * 表现为：待跟进列表里看不到这条（已排除），客户详情页却还红着。
+ * 现在统一：本条之后只要该客户还有新跟进记录就算已跟进，具体是提前/当天/逾期由 days 表达。
  *
  * @param string|null $nextFollowAt 计划下次跟进时间
  * @param string|null $result       跟进结果
- * @param string|null $doneAfterAt  该计划时间点之后该客户最早的跟进时间（由 SQL 子查询给出；null = 之后没跟进过）
- * @return array{state:string,done_at:?string,days:int} state: none|pending|overdue|late_done
- *              days 为自然日差：overdue=逾期天数，late_done=计划日晚多少天才跟进
+ * @param string|null $doneAfterAt  本条之后该客户最早的跟进时间（由 sql_follow_done_after() 给出；null = 之后再没跟进过）
+ * @return array{state:string,done_at:?string,days:int} state: none|pending|overdue|done
+ *              days 为自然日差：overdue=逾期天数（>=0）；done 下 负=提前几天、0=当天、正=逾期几天后才跟进
  */
 function follow_plan_status($nextFollowAt, $result = null, $doneAfterAt = null) {
     $none = ['state' => 'none', 'done_at' => null, 'days' => 0];
@@ -966,12 +1137,29 @@ function follow_plan_status($nextFollowAt, $result = null, $doneAfterAt = null) 
     }
     if (!empty($doneAfterAt)) {
         return [
-            'state'   => 'late_done',
+            'state'   => 'done',
             'done_at' => $doneAfterAt,
-            'days'    => max(0, $daysBetween($ts, strtotime($doneAfterAt))),
+            'days'    => $daysBetween($ts, strtotime($doneAfterAt)), // 负=提前、0=当天、正=逾期
         ];
     }
     return ['state' => 'overdue', 'done_at' => null, 'days' => max(0, $daysBetween($ts, time()))];
+}
+
+/**
+ * 「已完成」的人类可读文案（配合 follow_plan_status() 的 state=done 使用）
+ * 三处调用（跟进记录列表 / 客户详情时间线 / 首页）统一走这里，避免各自翻译漂移
+ *
+ * @param int $days follow_plan_status() 返回的 days（负=提前、0=当天、正=逾期）
+ */
+function follow_done_label($days) {
+    if ($days < 0) return '提前' . abs($days) . '天跟进';
+    if ($days > 0) return '逾期' . $days . '天后跟进';
+    return '当天已跟进';
+}
+
+/** 提前跟进是正面信号，用蓝色；当天 / 逾期后跟进保持中性灰 */
+function follow_done_color($days) {
+    return $days < 0 ? 'var(--primary)' : 'var(--gray-500)';
 }
 
 /**
@@ -1001,6 +1189,25 @@ function sql_follow_pending($alias = 'f') {
 /** sql_follow_pending() 要绑定的时间：明天 0 点（今天全天 + 已逾期都 < 它） */
 function follow_tomorrow_start() {
     return date('Y-m-d', strtotime('+1 day')) . ' 00:00:00';
+}
+
+/**
+ * SQL 片段：本条计划「之后实际跟进的时间」（配合 follow_plan_status() 的 $doneAfterAt 使用）
+ * 无绑定参数。返回 SELECT 表达式，调用处自行 AS done_after_at
+ *
+ * ⚠️ 口径**必须**与 sql_follow_pending() 的 NOT EXISTS 完全一致（2026-10-21 统一）：
+ * 「本条之后该客户还有任何更新的跟进记录」——按 created_at + id 定序，同秒插入的按 id 兜底。
+ * 旧写法是 `f2.created_at > f.next_follow_at`（严格晚于计划时间点），会把**提前跟进**
+ * （计划 09:00、实际 08:30）判成没跟进 → 详情页一直标红，却又不出现在待跟进列表里，自相矛盾。
+ * 现在一处定义、三处共用（dashboard / customer_detail / followups），不会再漂移。
+ *
+ * @param string $alias customer_followups 的别名
+ */
+function sql_follow_done_after($alias = 'f') {
+    return "(SELECT MIN(f2.created_at) FROM customer_followups f2"
+        . " WHERE f2.customer_id = {$alias}.customer_id"
+        . " AND (f2.created_at > {$alias}.created_at"
+        . "   OR (f2.created_at = {$alias}.created_at AND f2.id > {$alias}.id)))";
 }
 
 /**
@@ -1057,7 +1264,8 @@ function get_setting($key, $default = '') {
  * 新成本 = (入库前库存 × 原成本 + 本次入库量 × 本次单价) / (入库前库存 + 本次入库量)
  * 入库前库存 <= 0 或原成本为 0 时，直接取本次单价
  *
- * @return float|false
+ * @return float
+ * @throws Exception 参数非法或数据库更新失败时抛出，由调用方在事务内回滚
  */
 function update_avg_cost($productId, $warehouseId, $quantity, $price) {
     $pdo = getDB();
@@ -1065,7 +1273,9 @@ function update_avg_cost($productId, $warehouseId, $quantity, $price) {
     $warehouseId = intval($warehouseId);
     $quantity = floatval($quantity);
     $price = floatval($price);
-    if ($productId <= 0 || $warehouseId <= 0 || $quantity <= 0 || $price < 0) return false;
+    if ($productId <= 0 || $warehouseId <= 0 || $quantity <= 0 || $price < 0) {
+        throw new Exception("成本计算参数非法: product=$productId warehouse=$warehouseId qty=$quantity price=$price");
+    }
     try {
         $st = $pdo->prepare("SELECT quantity, COALESCE(avg_cost,0) as avg_cost FROM inventory WHERE product_id=? AND warehouse_id=?");
         $st->execute([$productId, $warehouseId]);
@@ -1083,7 +1293,7 @@ function update_avg_cost($productId, $warehouseId, $quantity, $price) {
         return $newCost;
     } catch (Exception $e) {
         error_log('update_avg_cost error: ' . $e->getMessage());
-        return false; // 成本计算失败不应阻断入库业务
+        throw $e; // 单据已确认但成本没落库会造成库存金额错账，必须让事务回滚
     }
 }
 
@@ -1160,11 +1370,12 @@ function confirm_loss_order($pdo, $id) {
 }
 
 /**
- * 撤回库存调整单——**含盘盈的单据一律不允许撤回**
+ * 撤回库存调整单（确认 → 草稿，库存与成本一并还原）
  *
- * 原因：盘盈时已经按填写单价把成本加权进去了，撤回只能把数量退回去，
- * 移动加权成本没法精确还原（这是所有进销存的通病）。与其留一个算不准的成本，
- * 不如禁止撤回、让用户另开一张反向调整单，账更干净。
+ * 盘盈行（加库存）的处理：确认时成本是按 diff@price 加权进去的，
+ * 撤回时按公式反推摘出来：old_cost = (现库存×现成本 − 盘盈量×盘盈单价) ÷ (现库存 − 盘盈量)。
+ * 若盘盈加的库存后来已出完（现库存 − 盘盈量 <= 0），成本保持不动，交给下次入库重新确定。
+ * 注意反推必须在减库存之前做，否则现库存里已经不含盘盈量，公式就错了。
  *
  * @return array ['ok'=>bool, 'msg'=>string]
  */
@@ -1180,28 +1391,37 @@ function withdraw_loss_order($pdo, $id) {
     $st->execute([$id]);
     $items = $st->fetchAll();
 
-    // actual_diff 是确认时写下的真实增减；老数据可能为空，退回用 quantity
-    foreach ($items as $it) {
-        $actual = $it['actual_diff'] !== null ? floatval($it['actual_diff']) : floatval($it['quantity']);
-        if ($actual > 0.000001) {
-            return [
-                'ok' => false,
-                'msg' => '该单包含盘盈（增加库存），撤回后成本无法精确还原，请另开一张反向调整单',
-            ];
-        }
-    }
-
     $pdo->beginTransaction();
     try {
         $pdo->prepare("UPDATE loss_orders SET status='draft' WHERE id=?")->execute([$id]);
+        $costStmt = $pdo->prepare("SELECT quantity, COALESCE(avg_cost,0) as avg_cost FROM inventory WHERE product_id=? AND warehouse_id=?");
+        $costUpd  = $pdo->prepare("UPDATE inventory SET avg_cost=? WHERE product_id=? AND warehouse_id=?");
         foreach ($items as $it) {
             $actual = $it['actual_diff'] !== null ? floatval($it['actual_diff']) : floatval($it['quantity']);
             if (abs($actual) < 0.000001) continue;
+
+            // 盘盈行撤回：反推还原加权成本（确认时是按 diff@price 加权进去的，现在把它摘出来）
+            // 公式：old_cost = (现库存×现成本 − 盘盈量×盘盈单价) ÷ (现库存 − 盘盈量)
+            // 必须在减库存之前算，因为要用的就是含盘盈的现库存
+            if ($actual > 0.000001) {
+                $price = floatval($it['price']);
+                $costStmt->execute([$it['product_id'], $order['warehouse_id']]);
+                $inv = $costStmt->fetch();
+                $curQty  = floatval($inv['quantity'] ?? 0);
+                $curCost = floatval($inv['avg_cost'] ?? 0);
+                $baseQty = $curQty - $actual; // 本次盘盈之前的库存
+                if ($baseQty > 0.000001 && $curCost > 0 && $price >= 0) {
+                    $oldCost = ($curQty * $curCost - $actual * $price) / $baseQty;
+                    $costUpd->execute([max(0, $oldCost), $it['product_id'], $order['warehouse_id']]);
+                }
+                // baseQty<=0 说明盘盈加的库存后来已出完，成本交给下次入库重新确定，不动它
+            }
+
             update_inventory($it['product_id'], $order['warehouse_id'], -$actual, 'loss', $order['bill_no'], 'loss', get_user_id(), '撤回库存调整');
         }
         add_log(get_user_id(), 'withdraw', 'loss_order', "撤回库存调整: {$order['bill_no']}");
         $pdo->commit();
-        return ['ok' => true, 'msg' => '已撤回，库存已恢复'];
+        return ['ok' => true, 'msg' => '已撤回，库存与成本已恢复'];
     } catch (Exception $e) {
         $pdo->rollBack();
         error_log('withdraw_loss_order error: ' . $e->getMessage());
@@ -1296,8 +1516,9 @@ function update_inventory($productId, $warehouseId, $quantity, $type, $billNo, $
     $quantity = floatval($quantity);
 
     if ($productId <= 0 || $warehouseId <= 0 || abs($quantity) < 0.000001) {
-        error_log("update_inventory 参数非法: product=$productId warehouse=$warehouseId qty=$quantity type=$type bill=$billNo");
-        return false;
+        $msg = "update_inventory 参数非法: product=$productId warehouse=$warehouseId qty=$quantity type=$type bill=$billNo";
+        error_log($msg);
+        throw new Exception($msg); // 静默返回 false 会让单据确认成功但库存没动
     }
 
     // 扣减前先锁定当前库存并校验，避免并发下扣成负数
@@ -1327,6 +1548,17 @@ function update_inventory($productId, $warehouseId, $quantity, $type, $billNo, $
     $stmt->execute([$productId, $warehouseId, $quantity, $type, $billNo, $billType, $userId, $remark, $now, $productId, $warehouseId]);
 
     return true;
+}
+
+/**
+ * 导出行数保护：超过上限直接拒绝，避免静默截断让用户以为导出完整。
+ */
+function assert_export_limit($count, $label = '数据') {
+    $count = intval($count);
+    if ($count <= EXPORT_MAX_ROWS) return;
+    http_response_code(413);
+    die($label . '共 ' . $count . ' 条，超过单次导出上限 ' . EXPORT_MAX_ROWS
+        . ' 条。请缩小筛选条件后分批导出，避免拖慢系统。');
 }
 
 /**
@@ -1514,13 +1746,31 @@ function apply_sql_dump_inner($pdo, $sql, $conflict = 'skip') {
 
 /**
  * 上传文件
+ * $index：multiple 多文件上传时取 $_FILES[$fieldName] 数组的第几个（2026-11-14）。
+ * 单文件 input（无 multiple）时 $_FILES[...] 各键是标量，$index 被忽略，行为与旧版完全一致
  */
-function upload_file($fieldName, $allowedTypes = ['jpg', 'jpeg', 'png', 'gif', 'pdf', 'doc', 'docx', 'xls', 'xlsx'], $maxSize = null) {
-    if (!isset($_FILES[$fieldName]) || $_FILES[$fieldName]['error'] !== UPLOAD_ERR_OK) {
+function upload_file($fieldName, $allowedTypes = ['jpg', 'jpeg', 'png', 'gif', 'pdf', 'doc', 'docx', 'xls', 'xlsx'], $maxSize = null, $index = 0) {
+    if (!isset($_FILES[$fieldName])) {
         return ['success' => false, 'message' => '文件上传失败'];
     }
 
-    $file = $_FILES[$fieldName];
+    // multiple 上传时 name/error/tmp_name/size 各键都是数组；单文件时是标量
+    $isMulti = is_array($_FILES[$fieldName]['name']);
+    $i = $isMulti ? intval($index) : 0;
+    // 超全局 $_FILES 在闭包内自动可见，无需 use（PHP 禁止 use auto-global）
+    $get = function ($key) use ($fieldName, $isMulti, $i) {
+        return $isMulti ? ($_FILES[$fieldName][$key][$i] ?? null) : ($_FILES[$fieldName][$key] ?? null);
+    };
+
+    if ($get('error') !== UPLOAD_ERR_OK) {
+        return ['success' => false, 'message' => '文件上传失败'];
+    }
+
+    $file = [
+        'name'     => (string)$get('name'),
+        'tmp_name' => (string)$get('tmp_name'),
+        'size'     => intval($get('size')),
+    ];
     $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
 
     if (!in_array($ext, $allowedTypes)) {
@@ -1582,6 +1832,55 @@ function upload_file($fieldName, $allowedTypes = ['jpg', 'jpeg', 'png', 'gif', '
         ];
     }
     return ['success' => false, 'message' => '文件保存失败（上传目录不可写？）'];
+}
+
+/**
+ * 合同附件列表读取（2026-11-14）：attachment 列存 JSON 数组 [{path,name,time},...]，
+ * 兼容老格式（单个路径字符串）——老合同读取时自动包装成单项数组，历史附件照常显示
+ */
+function contract_attachments($raw) {
+    $raw = trim((string)$raw);
+    if ($raw === '') return [];
+    if ($raw[0] === '[') {
+        $arr = json_decode($raw, true);
+        return is_array($arr) ? $arr : [];
+    }
+    return [['path' => $raw, 'name' => '', 'time' => '']];
+}
+
+/**
+ * 单据导出 PDF 的默认文件名（2026-11-14）：浏览器「另存 PDF」的文件名 = 新窗口 document.title。
+ * 合同、报价单共用同一套规则（docType 传「合同」/「报价」区分文档类型词）：
+ *   个人客户：{客户名称}{客户名称首字}总，如 丁毅 → 丁毅丁总合同-编号
+ *   企业客户：{公司全名}{客户名称}，如 哈尔滨XX科技有限公司+丁毅 → 哈尔滨XX科技有限公司丁毅合同-编号
+ *     （company 与 name 相同/互含时只取一次；企业客户没填公司名时退回个人格式——
+ *      customers.type 默认值是 company，很多个人客户被默认标成企业，直接按企业取 company 会得到空）
+ *   全空回落「{docType} - {billNo}」
+ *
+ * @param string $docType         文档类型词（合同/报价）
+ * @param string $customerName    客户名称（customers.name）
+ * @param string $customerType    客户类型（customers.type，'company'/'individual'）
+ * @param string $customerCompany 公司全名（customers.company）
+ * @param string $billNo          单据编号
+ * @return string
+ */
+function doc_pdf_filename($docType, $customerName, $customerType, $customerCompany, $billNo) {
+    $custName = trim((string)$customerName);
+    $custCo   = trim((string)$customerCompany);
+    $nameBase = '';
+    if ($custName === '' && $custCo === '') {
+        return "{$docType} - " . $billNo;   // 客户资料全空：回落旧命名
+    }
+    if (($customerType ?? '') === 'company' && $custCo !== '') {
+        if ($custName === '' || $custCo === $custName || mb_strpos($custCo, $custName) !== false || mb_strpos($custName, $custCo) !== false) {
+            $nameBase = $custCo;            // 名字重叠：公司全名出现一次就够
+        } else {
+            $nameBase = $custCo . $custName; // 公司全名 + 客户名称
+        }
+    } else {
+        $nameBase = $custName . mb_substr($custName, 0, 1) . '总';  // 个人格式（含企业但没填公司名的兜底）
+    }
+    return $nameBase . $docType . '-' . $billNo;
 }
 
 /**
@@ -1766,8 +2065,13 @@ function get_menu() {
             ['name' => '角色权限', 'url' => 'modules/system/roles.php', 'icon' => 'shield-halved', 'perm' => 'system_roles'],
             ['name' => '操作日志', 'url' => 'modules/system/logs.php', 'icon' => 'file-lines', 'perm' => 'system_logs'],
             ['name' => '系统设置', 'url' => 'modules/system/settings.php', 'icon' => 'sliders', 'perm' => 'system_settings'],
+            // 费用项目（运费/安装费/调试费…）：单据费用明细下拉的来源，仅管理员可维护
+            ['name' => '费用项目', 'url' => 'modules/system/fee_item.php', 'icon' => 'receipt', 'perm' => 'system_settings'],
             ['name' => '授权管理', 'url' => 'modules/system/license.php', 'icon' => 'key', 'perm' => 'system_settings'],
-            ['name' => '系统初始化', 'url' => 'modules/system/init.php', 'icon' => 'rotate-left', 'perm' => 'system'],
+            // 独立用 system_init：否则有 system 权限但非管理员的人看得到入口、点进去才报无权限
+            ['name' => '系统初始化', 'url' => 'modules/system/init.php', 'icon' => 'rotate-left', 'perm' => 'system_init'],
+            // 回收站仅管理员可见/可操作，perm='admin' 是菜单哨兵，不新增权限码
+            ['name' => '回收站', 'url' => 'modules/system/recycle_bin.php', 'icon' => 'trash', 'perm' => 'admin'],
             ['name' => '数据库备份', 'url' => 'modules/system/backup.php', 'icon' => 'database', 'perm' => 'system'],
         ]],
     ];
@@ -1823,6 +2127,7 @@ function get_page_name_map() {
         'modules/inventory/transfer_view.php' => '调拨单详情',
         'modules/product/customer_detail.php' => '客户详情',
         'modules/crm/customer_detail.php'    => 'CRM客户详情',
+        'modules/crm/duplicates.php'        => '客户查重', // 一键查重（附属页，不在菜单里，不注册会显示文件名）
         'modules/product/supplier_detail.php' => '供应商详情',
         'modules/product/catalog_print.php'  => '产品目录打印',
         'modules/product/employee.php'       => '员工管理', // 已弃用，进入后立即跳转用户管理
@@ -2427,6 +2732,61 @@ function sync_order_received($orderId) {
 }
 
 /**
+ * 「现金口径已收金额」SQL 片段（2026-11-16）
+ *
+ * 背景：订单 received_amount 按核销明细汇总，其中包含 source='rebate' 的返款折让行
+ * （客户没实际打钱的回扣/返点，见收款折让方案）。这个口径对「应收余额」「收款状态」
+ * 是**正确**的（折让就是为了把订单收清），但对「客户回款」「业绩提成」这类
+ * **现金口径**是虚增的——客户实际只打了 9.5 万，不能报 10 万。
+ *
+ * 用法：报表现金口径聚合时用 SUM(本函数) 代替 SUM(received_amount)
+ *   COALESCE(SUM({sql_cash_received('so')}),0)
+ *
+ * 折让净额子查询按 confirmed 过滤——已作废的收款单其折让核销行不会虚减本口径。
+ *
+ * @param string $alias 订单表别名（默认 o）
+ * @return string SQL 表达式（别名必须是 sales_orders 表的引用）
+ */
+function sql_cash_received($alias = 'o') {
+    $a = preg_replace('/[^A-Za-z0-9_]/', '', (string)$alias);
+    if ($a === '') { $a = 'o'; }
+    return "({$a}.received_amount - " . sql_rebate_total($a) . ")";
+}
+
+/**
+ * 「已核销的返款折让」SQL 片段（2026-11-16）
+ *
+ * 返款折让让订单「收清」但没有对应的现金流入。做回款率时不能只拿现金比全额
+ * （10 万订单收 9.5 万现金 + 5 千折让，现金比全额 = 95%，看着像没收清），
+ * 正确口径是：(现金 + 折让) / 全额 = 100%。所以报表要把折让单独列出来，
+ * 用户能当场验算，也便于管理层看「这单让了多少」。
+ *
+ * @param string $alias 订单表别名（默认 o）
+ * @return string SQL 表达式
+ */
+function sql_rebate_total($alias = 'o') {
+    $a = preg_replace('/[^A-Za-z0-9_]/', '', (string)$alias);
+    if ($a === '') { $a = 'o'; }
+    return "(COALESCE((SELECT SUM(ra.amount) FROM receipt_allocations ra"
+         . " INNER JOIN receipts rr ON rr.id=ra.receipt_id"
+         . " WHERE ra.order_id={$a}.id AND ra.source='rebate' AND rr.status='confirmed'),0))";
+}
+
+/**
+ * 回款率（2026-11-16）
+ * 口径：(现金已收 + 返款折让) / 订单总额 —— 折让是为了让订单收清，不能拉低回款率。
+ * @param float $cash   现金已收
+ * @param float $rebate 折让
+ * @param float $total  订单总额
+ * @return float 0~100 的百分数，total<=0 时返回 0
+ */
+function pay_ratio($cash, $rebate, $total) {
+    $total = floatval($total);
+    if ($total <= 0.005) return 0.0;
+    return round((floatval($cash) + floatval($rebate)) / $total * 100, 1);
+}
+
+/**
  * 客户的「可用预收款」余额
  * 口径：该客户所有未核销（order_id=0）的收款核销明细之和；已作废的收款单自动排除。
  * 这是全站唯一的预收款余额口径，任何地方要显示/校验预收款都调它。
@@ -2613,6 +2973,177 @@ function ensure_print_templates_table($pdo = null) {
 }
 
 /**
+ * 系统内置打印模板的默认内容（唯一来源，2026-11-12 收编）
+ *
+ * 背景：这三个模板原先是「谁先访问谁建」——产品项目方案单在 print_tpl.php 和 quote_view.php
+ * 各存一份内容、产品目录只在 catalog_print.php 建、销售合同只在 print_tpl.php 建。
+ * 结果全新安装后打开「打印模板」页看不到产品目录，而且默认样式改一处漏两处。
+ * 现在集中到此，三处页面统一调用 ensure_default_print_templates()，打开任一页即自愈。
+ *
+ * ⚠️ nowdoc 里的 {xxx} 是打印占位符，不会被 PHP 插值；改动内容前后请跑 scripts 校验或肉眼比对
+ *    渲染结果（HTML 标签间换行会被浏览器折叠，不影响版式）。
+ *
+ * @param string $key quote | product_catalog | sales_contract
+ * @return string 模板 HTML（占位符原样保留）
+ */
+function default_print_template_html($key) {
+    if ($key === 'quote') {
+        // 产品项目方案单：黑底标题 + TO 客户区 + 致谢语 + 明细表 + 费用/优惠 + 合计 + 备注
+        return <<<'HTML'
+<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">
+<div style="background:#000;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;border-radius:4px 4px 0 0;">
+<h1 style="margin:0;font-size:28px;font-weight:bold;letter-spacing:4px;">产品项目方案单</h1>
+<div style="text-align:right;line-height:1.7;">
+<div style="font-size:18px;font-weight:bold;">{company_name}</div>
+<div style="font-size:13px;opacity:0.9;">{company_address}</div>
+</div></div>
+<div style="padding:10px 0 4px 0;font-size:14px;line-height:1.9;">
+<div><strong>TO：</strong>{customer_name}</div>
+<div style="display:flex;flex-wrap:wrap;gap:20px;">
+<span><strong>报价日期：</strong>{bill_date}</span>
+<span><strong>电话：</strong>{customer_phone}</span>
+<span><strong>联系人：</strong>{customer_contact}</span>
+</div></div>
+<div style="background:#ffc000;padding:8px 16px;font-weight:bold;margin:8px 0 0 0;font-size:14px;border:1px solid #000;border-bottom:none;">感谢您对本公司的支持与信赖，贵公司所需产品报价如下：</div>
+<table border="1" cellspacing="0" cellpadding="5" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #000;table-layout:fixed;">
+<thead><tr style="background:#1e6bb8;color:#fff;font-size:14px;font-weight:bold;">
+<th style="width:55px;">编码</th>
+<th style="width:100px;">产品图片</th>
+<th style="width:75px;">产品名称</th>
+<th>描述</th>
+<th style="width:75px;">价格</th>
+<th style="width:50px;">数量</th>
+<th style="width:80px;">金额</th>
+</tr></thead>
+<tbody>{items}</tbody>
+</table>{fee_rows}{discount_row}<div style="background:#ffc000;padding:10px 16px;display:flex;justify-content:space-between;font-weight:bold;font-size:14px;border:1px solid #000;border-top:none;">
+<span>小写合计（人民币）：{total_amount}</span>
+<span>大写合计（人民币）：{total_amount_cn}</span>
+</div>
+<div style="background:#ffc000;padding:10px 16px;font-size:13px;line-height:1.9;border:1px solid #000;border-top:1px dashed #000;">
+<strong>备注：</strong><br>{remark}</div>
+</div>
+HTML;
+    }
+
+    if ($key === 'product_catalog') {
+        // 产品目录：深蓝标题 + 日期/电话 + 编码/图片/名称/描述四列表格
+        return <<<'HTML'
+<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">
+<div style="background:#2c3e50;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;border-radius:4px 4px 0 0;">
+<h1 style="margin:0;font-size:28px;font-weight:bold;letter-spacing:4px;">产品目录</h1>
+<div style="text-align:right;line-height:1.7;">
+<div style="font-size:18px;font-weight:bold;">{company_name}</div>
+<div style="font-size:13px;opacity:0.9;">{company_address}</div>
+</div></div>
+<div style="padding:10px 0 4px 0;font-size:14px;line-height:1.9;">
+<div style="display:flex;flex-wrap:wrap;gap:20px;">
+<span><strong>日期：</strong>{print_date}</span>
+<span><strong>电话：</strong>{company_phone}</span>
+</div></div>
+<table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #2c3e50;table-layout:fixed;">
+<thead><tr style="background:#2c3e50;color:#fff;font-size:13px;font-weight:bold;">
+<th style="width:55px;">编码</th>
+<th style="width:180px;">产品图片</th>
+<th style="width:75px;">产品名称</th>
+<th style="width:50%;">描述</th>
+</tr></thead>
+<tbody>{items}</tbody>
+</table>
+<div style="padding:14px 16px;font-size:13px;line-height:1.9;background:#f8f9fa;border:1px solid #2c3e50;border-top:1px dashed #2c3e50;margin-top:0;">
+<strong>备注：</strong><br>{remark}</div>
+</div>
+HTML;
+    }
+
+    if ($key === 'sales_contract') {
+        // 销售合同：六条式条款，附件（整份报价单）由 {attachment} 另起一页
+        return <<<'HTML'
+<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">
+<div style="text-align:center;font-size:22px;font-weight:bold;letter-spacing:6px;margin-bottom:6px;">供 货 合 同</div>
+<div style="text-align:right;font-size:12px;color:#555;margin-bottom:8px;">合同编号：{contract_no}</div>
+<div style="font-size:12px;line-height:1.9;text-align:left;margin-bottom:10px;">
+<div style="font-weight:bold;">甲方（需方）</div>
+<div style="margin-bottom:8px;">{party_a_info}</div>
+<div style="font-weight:bold;">乙方（供方）</div>
+<div>{party_b_info}</div>
+</div>
+<div style="font-size:12px;line-height:1.9;margin:10px 0;">根据《中华人民共和国民法典》及相关法律的规定，就甲方向乙方购买商品事宜，双方经友好协商签订如下合同：</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第一条 设备采购清单</div>
+<div style="font-size:12px;line-height:1.9;">{purchase_desc}，{tax_note}；本合同设备备货周期为 {prep_days} 个工作日。</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第二条 付款方式、步骤</div>
+<div style="font-size:12px;line-height:1.9;">{payment_terms}</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第三条 收货时间、地点和验收</div>
+<div style="font-size:12px;line-height:1.9;">收货地点：{delivery_place}　甲方授权接货经办人：{receiver_name}　电话：{receiver_phone}<br>收到货后甲方验货，对产品质量有异议的，应当在收到货物之日以书面方式向乙方提出异议。逾期未提出的，视为验收合格，乙方完成交付义务。</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第四条 产品的保修</div>
+<div style="font-size:12px;line-height:1.9;">{warranty}。24小时技术支持热线：{hotline}</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第五条 争议的解决方式</div>
+<div style="font-size:12px;line-height:1.9;">履行合同过程中发生争议，双方应本着友好协商的态度解决。如协商无效，可向原告所在地人民法院提起相关诉讼。</div>
+<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第六条 其他</div>
+<div style="font-size:12px;line-height:1.9;">{terms}<br>本合同自双方授权代表签字之日起生效；本合同一式两份，双方各执一份。</div>
+<div style="text-align:right;font-size:13px;font-weight:bold;padding:6px 0;">合同总金额：￥{total_amount}（大写：{total_amount_cn}）</div>
+<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:14px;"><tr>
+<td style="border:1px solid #000;padding:10px;vertical-align:top;height:110px;text-align:left;">{party_a_sign}</td>
+<td style="border:1px solid #000;padding:10px;vertical-align:top;height:110px;text-align:left;">{party_b_sign}</td>
+</tr></table>{attachment}</div>
+HTML;
+    }
+
+    return '';
+}
+
+/**
+ * 默认打印模板自愈：确保内置模板都存在（缺哪个补哪个，已有则跳过、不覆盖用户改过的内容）
+ *
+ * 全新安装后打开「打印模板」管理页即可看到全部内置模板，不必先去其它页面"踩点"触发。
+ * 幂等：按 name 判重（模板名是业务标识，改内容请用编辑功能，不要改名）。
+ * type 错位自愈（2026-11-13）：老库升级可能出现「name 相同但 type 是旧值」的模板行——
+ * 若只按 name 判重会跳过不建，而各页面按 type 查询又查不到，表现为模板明明"存在"、
+ * 下拉却是空的。所以 name+type 双查：type 不符就 UPDATE 修正（内置三套的 type 是确定的）。
+ *
+ * @param PDO|null $pdo
+ * @return void
+ */
+function ensure_default_print_templates($pdo = null) {
+    if (!$pdo) $pdo = getDB();
+    ensure_print_templates_table($pdo);
+
+    // name => [type, is_default]
+    $defaults = [
+        '产品项目方案单（含图片+描述）' => ['quote', 0],
+        '产品目录（含图片+描述）'       => ['product_catalog', 1],   // 目录默认模板 ★
+        '产品销售合同（标准版）'         => ['sales_contract', 1],    // 合同默认模板 ★
+    ];
+
+    try {
+        $names = array_keys($defaults);
+        $in = implode(',', array_fill(0, count($names), '?'));
+        // name => type（库里现有行）；判重 + type 校正都基于它
+        $st = $pdo->prepare("SELECT name, type FROM print_templates WHERE name IN ($in)");
+        $st->execute($names);
+        $exist = [];
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $exist[$row['name']] = $row['type'];
+        }
+
+        $ins = $pdo->prepare("INSERT INTO print_templates (name,type,content,is_default) VALUES (?,?,?,?)");
+        $fix = $pdo->prepare("UPDATE print_templates SET type=? WHERE name=?");
+        foreach ($defaults as $name => $meta) {
+            if (isset($exist[$name])) {
+                // 同名但 type 是旧值（老库升级残留）→ 修正归类，否则各页面按 type 查不到它
+                if ($exist[$name] !== $meta[0]) {
+                    $fix->execute([$meta[0], $name]);
+                }
+                continue;
+            }
+            $ins->execute([$name, $meta[0], default_print_template_html($meta[0]), $meta[1]]);
+        }
+    } catch (Exception $e) {
+        error_log('ensure_default_print_templates failed: ' . $e->getMessage());
+    }
+}
+
+/**
  * 商品列表的查询条件（唯一来源）
  * 列表页、xlsx 导出、产品目录 PDF 打印共用同一份条件，保证「查什么就导出什么」。
  *
@@ -2634,6 +3165,81 @@ function build_product_filter() {
         $params[] = $categoryId;
     }
     return ['search' => $search, 'category_id' => $categoryId, 'cond' => $cond, 'params' => $params];
+}
+
+/**
+ * 商品排序重排（全表连续 1..N，插入式）
+ * ---------------------------------------------------------------
+ * $moveId > 0 时：把该商品摘出来，插到第 $toPos 位，原第 $toPos 位及之后全部顺移；
+ * $moveId = 0 时：只把现有顺序压实成 1..N（删除商品后填洞用）。
+ *
+ * ⚠️ 调用方必须自己开事务：内部用的是 SELECT ... FOR UPDATE，
+ *    在 autocommit 下锁会立刻释放，两个人同时调序就会互相覆盖。
+ * ⚠️ 只写 sort_order，不碰 sku / id —— SKU 的唯一性和生成规则完全不受影响。
+ * ⚠️ updated_at=updated_at：否则重排一次，全表商品的「修改时间」都被刷成现在。
+ */
+function product_sort_reseat($pdo, $moveId = 0, $toPos = 0) {
+    $ids = $pdo->query("SELECT id FROM products ORDER BY sort_order, id FOR UPDATE")
+        ->fetchAll(PDO::FETCH_COLUMN);
+    $ids = array_map('intval', $ids);
+    $total = count($ids);
+    if ($total === 0) return;
+
+    if ($moveId > 0) {
+        $idx = array_search(intval($moveId), $ids, true);
+        if ($idx === false) return;
+        array_splice($ids, $idx, 1);
+        // 越界夹到首/尾，保证不会插到数组外面
+        $pos = max(1, min($total, intval($toPos)));
+        array_splice($ids, $pos - 1, 0, [intval($moveId)]);
+    }
+
+    $upd = $pdo->prepare("UPDATE products SET sort_order=?, updated_at=updated_at WHERE id=?");
+    $i = 0;
+    foreach ($ids as $pid) {
+        $upd->execute([++$i, $pid]);
+    }
+}
+
+/**
+ * 销售单据归属人（user_id 字段）
+ * ---------------------------------------------------------------
+ * 2026-11-04 约定：管理员代建/移交单据时，归属 = 指定的业务员，
+ * 不再是"谁登录就归谁"；业务员自己建单 = 自己（非管理员的业务员
+ * 下拉是锁死的，选出来还是自己，两种情况合起来就用这一个函数）。
+ * 后续报价→订单/合同、合同→订单、订单→出库一律继承父单归属，
+ * 不要再写 get_user_id()。
+ *
+ * $employeeId：表单里选的业务员 id，0 = 没选（归管理员自己）
+ */
+function doc_owner_id($employeeId = 0) {
+    $eid = intval($employeeId);
+    if ($eid > 0 && get_user_role() === 'admin') return $eid;
+    return get_user_id();
+}
+
+/**
+ * 单据归属人与客户归属不一致的提醒（Q5 口径：只提示、不拦截）
+ * ---------------------------------------------------------------
+ * 客户张三归业务员 A（customers.owner_id=A），管理员代建时指定了
+ * 业务员 B —— 允许保存，返回一条提示文字（无不一致时返回空串），
+ * 由调用方决定怎么展示：普通提交用 flash_set()，AJAX 保存就把文字
+ * 拼进返回 msg。放在 commit 之前调用（事务内查库）。
+ */
+function doc_owner_mismatch_notice($pdo, $docOwner, $customerId) {
+    $docOwner = intval($docOwner);
+    $customerId = intval($customerId);
+    if ($docOwner <= 0 || $customerId <= 0) return '';
+    $st = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+    $st->execute([$customerId]);
+    $ownerId = intval($st->fetchColumn());
+    if ($ownerId > 0 && $ownerId !== $docOwner) {
+        $st2 = $pdo->prepare("SELECT real_name FROM users WHERE id=?");
+        $st2->execute([$ownerId]);
+        $ownerName = trim((string)$st2->fetchColumn());
+        return "该客户的归属业务经理是 {$ownerName}，与本单归属的业务员不一致，请留意跟进口径";
+    }
+    return '';
 }
 
 /* =====================================================================
@@ -2883,7 +3489,23 @@ function cancel_sales_order($orderId, $reason, $receiptActions = []) {
  */
 function rollback_upstream_on_order_cancel($pdo, $order) {
     $cid = intval($order['contract_id'] ?? 0);
-    if (!$cid) return;
+    $orderId = intval($order['id'] ?? 0);
+    if (!$cid) {
+        // 报价直转订单不产生合同，订单表也没有 quote_id，只能从报价的 order_id 反向找回来源。
+        // 不补这一支的话，取消订单后报价会永远停在 quoted，既不能编辑也不能重新转单。
+        if ($orderId > 0) {
+            $stq = $pdo->prepare("SELECT id, bill_no, status FROM sales_quotes WHERE order_id=?");
+            $stq->execute([$orderId]);
+            foreach ($stq->fetchAll(PDO::FETCH_ASSOC) as $q) {
+                if (($q['status'] ?? '') !== 'quoted') continue;
+                $pdo->prepare("UPDATE sales_quotes SET status='draft', order_id=NULL WHERE id=? AND status='quoted' AND order_id=?")
+                    ->execute([$q['id'], $orderId]);
+                add_log(get_user_id(), 'update', 'sales_quote',
+                    "订单取消后回退上游: 报价 {$q['bill_no']} → 可编辑（直转订单链路）");
+            }
+        }
+        return;
+    }
 
     $st = $pdo->prepare("SELECT * FROM sales_contracts WHERE id=?");
     $st->execute([$cid]);
@@ -2946,14 +3568,256 @@ function undo_sales_outstock($outstockId, $reason) {
     $pdo->prepare("UPDATE sales_outstocks SET status='cancelled', cancel_reason=? WHERE id=?")
         ->execute([$reason, $outstockId]);
 
-    // 订单回到已确认（可重新出库）；已取消的订单不动
-    $st = $pdo->prepare("SELECT id, status FROM sales_orders WHERE id=?");
-    $st->execute([intval($outstock['order_id'])]);
-    $order = $st->fetch();
-    if ($order && $order['status'] === 'shipped') {
-        $pdo->prepare("UPDATE sales_orders SET status='confirmed' WHERE id=?")->execute([intval($order['id'])]);
-    }
+    // 订单状态重算（2026-11-14 分批发货）：撤销后按剩余有效出库量流转
+    // （还有别的有效出库单 → partial；全撤光 → confirmed），已取消/completed 等终态不动
+    recalc_order_ship_status(intval($outstock['order_id']));
 
     add_log(get_user_id(), 'undo', 'sales_outstock', "撤销出库: {$outstock['bill_no']} 原因: $reason");
     return true;
+}
+
+/**
+ * 按累计已出数量重算订单出库状态（2026-11-14 分批发货）：
+ *   累计已出 = 0        → confirmed（可出库）
+ *   0 < 累计 < 订购总量 → partial（部分出库，可继续出剩余）
+ *   累计 ≥ 订购总量     → shipped（已出库）
+ * 终态（completed/cancelled）订单不动；order_id=0（手工出库）直接返回。
+ * 保存出库单、撤销出库后都必须调用。
+ */
+function recalc_order_ship_status($orderId) {
+    $pdo = getDB();
+    $orderId = intval($orderId);
+    if ($orderId <= 0) return;
+    $st = $pdo->prepare("SELECT status FROM sales_orders WHERE id=?");
+    $st->execute([$orderId]);
+    $order = $st->fetch();
+    if (!$order || !in_array($order['status'], ['confirmed', 'shipped', 'partial'], true)) return;
+
+    $st = $pdo->prepare("SELECT COALESCE(SUM(oi.quantity),0) FROM sales_outstock_items oi
+        JOIN sales_outstocks o ON o.id=oi.outstock_id WHERE o.order_id=? AND o.status='confirmed'");
+    $st->execute([$orderId]);
+    $outed = floatval($st->fetchColumn());
+
+    $st = $pdo->prepare("SELECT COALESCE(SUM(quantity),0) FROM sales_order_items WHERE order_id=?");
+    $st->execute([$orderId]);
+    $ordered = floatval($st->fetchColumn());
+
+    if ($outed <= 0.001) $new = 'confirmed';
+    elseif ($outed + 0.001 >= $ordered) $new = 'shipped';
+    else $new = 'partial';
+
+    if ($new !== $order['status']) {
+        $pdo->prepare("UPDATE sales_orders SET status=? WHERE id=?")->execute([$new, $orderId]);
+    }
+}
+
+/**
+ * 应用「系统设置 → 时区」（PHP 侧 + MySQL 会话侧都要设）
+ *
+ * 背景：date_default_timezone_set('Asia/Shanghai') 只写在 install 生成的 config/database.php 里，
+ * 早于安装向导手工部署的服务器没有这一行，PHP 会退回 UTC —— date('Y-m-d H:i') 比北京时间慢 8 小时，
+ * 而 created_at 走的是 MySQL 的 NOW()，于是「表单里的当前时间」和「实际入库时间」对不上。
+ * 现在时区由系统设置控制，运行时在这里统一生效。
+ *
+ * 两侧都要设：只设 PHP 的话，SQL 里的 NOW() / CURDATE() 仍按 MySQL 自己的时区算，照样对不上。
+ * 调用点：includes/header.php（每个页面都会经过）。全程 try/catch —— 未安装或设置表还没建时
+ * 静默退回 Asia/Shanghai，绝不能因为设时区把整站搞挂。
+ */
+function apply_system_timezone() {
+    static $applied = false;
+    if ($applied) return;
+    $applied = true;
+
+    $tz = 'Asia/Shanghai';
+    if (function_exists('getDB')) {
+        try {
+            $v = getDB()->query("SELECT setting_value FROM system_settings WHERE setting_key='timezone'")->fetchColumn();
+            if ($v && in_array($v, timezone_identifiers_list(), true)) {
+                $tz = $v;
+            }
+        } catch (Exception $e) {}
+    }
+    date_default_timezone_set($tz);
+
+    if (function_exists('getDB')) {
+        try {
+            // MySQL 只认 ±HH:MM 偏移，借 PHP 的 DateTime 把时区名换算出来
+            $offset = (new DateTime('now', new DateTimeZone($tz)))->format('P');
+            getDB()->exec("SET time_zone = '" . $offset . "'");
+        } catch (Exception $e) {}
+    }
+}
+
+/**
+ * 收款用途（管理员在 receive_purpose.php 维护）
+ *
+ * 以前是写在 receive.php 和 order_view.php 里的两份硬编码数组，改一次要动两处、迟早漂移，
+ * 现在统一从 receipt_purposes 表读（建表与预置数据见 includes/migration.php）。
+ *
+ * @param bool $includeDisabled true=含停用项（历史记录显示用），false=只要启用项（下拉用）
+ * @return array code => name，按 sort 排序
+ */
+function get_receipt_purposes($includeDisabled = false) {
+    static $cache = [];
+    $key = $includeDisabled ? 'all' : 'active';
+    if (isset($cache[$key])) return $cache[$key];
+
+    $list = [];
+    try {
+        $sql = "SELECT code, name FROM receipt_purposes";
+        if (!$includeDisabled) $sql .= " WHERE status=1";
+        $sql .= " ORDER BY sort, id";
+        foreach (getDB()->query($sql)->fetchAll() as $r) {
+            $list[$r['code']] = $r['name'];
+        }
+    } catch (Exception $e) {
+        // 表还没建（迁移未跑到）时退回内置默认值，保证收款功能不受影响
+        $list = ['deposit'=>'定金','balance'=>'尾款','progress'=>'进度款','full'=>'全款','other'=>'其他'];
+    }
+    return $cache[$key] = $list;
+}
+
+/**
+ * 收款用途的显示文字
+ *
+ * 找不到映射时**直接返回原值**（而不是空字符串）：管理员删除某个用途时，
+ * 历史收款记录的 purpose 会被固化成当时的中文名（见 receive_purpose.php 的删除逻辑），
+ * 此后映射表里没有这个 key，但原值本身就是「定金」这类可直接显示的中文 ——
+ * 显示原值正是「删除后历史记录仍显示原用途文字」的实现方式。
+ */
+function receipt_purpose_label($purpose, $purposes = null) {
+    if ($purpose === '' || $purpose === null) return '';
+    if ($purposes === null) $purposes = get_receipt_purposes(true);
+    return $purposes[$purpose] ?? $purpose;
+}
+
+/**
+ * 单据（报价单 / 销售订单）金额汇总 —— 含税 + 押金
+ *
+ * ⚠️ 口径（2026-10-26 用户拍板，改之前先读完这段）：
+ *   行金额   = 数量 × 单价 × (1 + 税率)      ← 押金【不】参与
+ *   总金额   = Σ 行金额（即价税合计），写入单据 total_amount
+ *   押金合计 = Σ (数量 × 单位押金)           ← 单独列示，【不计入】总金额
+ *   本单合计 = 总金额 + 押金合计              ← 对客户的应收总数（grand）
+ *
+ * ⚠️ 两套口径并存，用错地方财务就对不上（2026-10-26 用户拍板）：
+ *     total（价税合计）= 财务口径 → 写入 total_amount、收款核销、应收余额、业绩统计、报表
+ *     grand（本单合计）= 对客口径 → 表单/详情展示、打印的小写大写、合同金额、合同转订单额度
+ *
+ * 押金刻意不计入 total：押金要退还（负债不是收入）。计进 total_amount 会让订单应收虚高——
+ * 客户交 10 万货款 + 2 万押金，若 total_amount=12 万，收款 12 万显示「已收满」，
+ * 退 2 万押金时退款冲减订单已收 → 订单退回「未收满」，可货款早就收清了，这是假状态。
+ * 正确走法：total=10 万，收款录两笔（10 万全款 + 2 万押金），
+ * 收款模块会自动把超出的部分（或手工那笔）放进**客户预收池**，退押金从预收池出、不影响订单。
+ * （依赖 receive.php 的「收超自动进预收池」与 refund_receipt_allocation() 退款）
+ *
+ * ⚠️ 后端是权威计算：前端 assets/js/doc-amount.js 只作预览，保存时一律用本函数重算，
+ *    否则浮点误差会让「明细金额之和」与「主表 total_amount」对不上（详情页会做一致性展示）。
+ *
+ * @param array $items   明细行，每行 ['qty'=>, 'price'=>, 'deposit'=>]
+ * @param float $taxRate 税率百分数（13 表示 13%），0 或负数表示不含税
+ * @param int   $taxMode 税额算法：1=价外税 ×(1+税率)（默认，兼容所有现有调用）2=价内税 ÷(1−税率)
+ * @param int   $feeTax  费用明细是否计税（2026-11-10）：0=费用是含税原值直加（现行/老单据）
+ *                       1=费用行是不含税价，按税率+算法算成含税、费用税额并入税额行
+ * @param float $feesCost 费用实际成本合计（2026-12-01 口径B升级，doc_fees_cost_total() 的结果）：
+ *                       仅用于毛利核算的「费用差价」，不影响 total/grand 等任何金额
+ * @return array{goods:float,tax:float,total:float,deposit:float,grand:float,fees:float,fees_raw:float}
+ *         goods=货款小计 tax=税额(含费用税) total=价税合计 deposit=押金合计 grand=本单合计总金额
+ *         fees=费用合计（计税时为含税值，用于显示/合计） fees_raw=费用原值（不含税输入）
+ *         fees_net=费用差价（不含税收入−实际成本；毛利 = goods − discount − purchase + fees_net）
+ */
+function calc_doc_amounts($items, $taxRate = 0, $fees = 0, $discount = 0, $taxMode = 1, $feeTax = 0, $feesCost = 0) {
+    $rate = floatval($taxRate) / 100;
+    if ($rate < 0) $rate = 0;
+
+    $goods = 0.0; $subtotal = 0.0; $deposit = 0.0; $purchase = 0.0;
+    foreach ($items as $it) {
+        $qty   = floatval($it['qty'] ?? 0);
+        $price = floatval($it['price'] ?? 0);
+        $dep   = floatval($it['deposit'] ?? 0);
+        $goods += $qty * $price;
+        // 逐行四舍五入再累加，与前端逐行 toFixed(2) 累加的顺序一致，保证两端结果相同。
+        // 行金额换算走 calc_tax_row_amount()：价外 ×(1+r) / 价内 ÷(1−r)，全系统同一套公式
+        $subtotal += calc_tax_row_amount($qty, $price, $taxRate, $taxMode);
+        $deposit += $qty * $dep;
+        // 采购合计（报价单「带采购」用，其他单据 items 无 purchase 键恒为 0，不影响）
+        $purchase += $qty * floatval($it['purchase'] ?? 0);
+    }
+    $goods    = round($goods, 2);
+    $subtotal = round($subtotal, 2);   // 商品价税合计（改造前这里叫 total，口径不变）
+    $deposit  = round($deposit, 2);
+    $purchase = round($purchase, 2);
+
+    // 费用与整单优惠（只减商品部分）
+    // 费用默认口径（2026-11-10 前）：含税原值，填多少算多少，不再乘税率；
+    // feeTax=1 时费用行是【不含税价】：按本单税率+算法算成含税，费用税额并入税额行（Q4 合并显示）。
+    // 优惠仍只减商品部分、不碰费用（规则不变）
+    $feesRaw = round(floatval($fees), 2);
+    if ($feesRaw < 0) $feesRaw = 0;
+    $fees = $feesRaw;
+    if ($feeTax && $feesRaw > 0) {
+        $fees = calc_tax_row_amount($feesRaw, 1, $taxRate, $taxMode);
+    }
+    $discount = round(floatval($discount), 2);
+    if ($discount < 0) $discount = 0;
+    if ($discount > $subtotal) $discount = $subtotal;   // 优惠最多把货款含税额减到 0
+
+    // 应收总计：商品价税合计 + 费用(计税时为含税) − 优惠。fees/discount 都为 0 时与改造前完全一致
+    $total = round($subtotal + $fees - $discount, 2);
+
+    return [
+        'goods'    => $goods,
+        // 税额 = 商品税 + 费用税（费用计税时）。倒挤保证「货款小计 + 商品税」= 价税合计、
+        // 「价税合计 + 费用含税」= 应收总计，两个恒等式都成立
+        'tax'      => round($subtotal - $goods + ($fees - $feesRaw), 2),
+        'subtotal' => $subtotal,                    // 商品价税合计（不含费用、不扣优惠）
+        'fees'     => $fees,                        // 费用合计（计税时=含税值）
+        'fees_raw' => $feesRaw,                     // 费用原值（不含税输入，打印逐行换算用）
+        // 费用差价（2026-12-01 口径B升级）= 不含税收入 − 实际成本。费用计税时收入按不含税 raw 计
+        // （销项税不是收入），不计税时 raw 即收入。只进毛利，不进任何应收/合计
+        'fees_net' => round($feesRaw - max(0.0, floatval($feesCost)), 2),
+        'discount' => $discount,
+        'total'    => $total,                       // 应收总计（财务口径，写 *_amount）
+        'deposit'  => $deposit,
+        // 采购合计（内部参考，不进 total/grand）
+        'purchase' => $purchase,
+        // 本单合计总金额 = 应收总计 + 押金。这是**对客户的应收总数**（对客口径），
+        // 与 total（财务口径）是两套，别混用：财务/收款核销/报表用 total，
+        // 展示/打印小写大写/合同金额/合同转订单额度用 grand
+        'grand'    => round($total + $deposit, 2),
+    ];
+}
+
+/**
+ * 行含税金额（2026-11-10：支持价外/价内两种税额算法）
+ *   taxMode 1 = 价外税（现行，法定发票口径）：含税 = 不含税 × (1 + 税率)
+ *   taxMode 2 = 价内税（"含 X 个点"的商业口径）：含税 = 不含税 ÷ (1 − 税率)，税额 = 含税 × 税率
+ * ⚠️ 全系统唯一的不含税→含税换算入口：calc_doc_amounts()、calc_doc_row_amount()、
+ *    前端 doc-amount.js 都必须走同一套公式，出现第三种算法就是对不上的开始。
+ * 价内税税率 ≥ 100% 时按 99.99% 兜底（分母不能为 0），前端表单同时限制 max=99.99
+ */
+function calc_tax_row_amount($qty, $price, $taxRate = 0, $taxMode = 1) {
+    $rate = floatval($taxRate) / 100;
+    if ($rate < 0) $rate = 0;
+    if (intval($taxMode) === 2) {
+        if ($rate >= 1) $rate = 0.9999;
+        return round(floatval($qty) * floatval($price) / (1 - $rate), 2);
+    }
+    return round(floatval($qty) * floatval($price) * (1 + $rate), 2);
+}
+
+/**
+ * 单行金额（含税，不含押金）
+ * 与 calc_doc_amounts() 同源，供「行金额」单独展示/回填时使用，别另写一遍公式
+ */
+function calc_doc_row_amount($qty, $price, $taxRate = 0, $taxMode = 1) {
+    return calc_tax_row_amount($qty, $price, $taxRate, $taxMode);
+}
+
+/**
+ * 常用税率预设（%），报价单/销售订单的税率下拉用；允许手输其它值，这里只是快捷选项
+ * 两个表单共用，避免一处加了 6% 另一处没有
+ */
+function get_tax_rate_options() {
+    return [1, 3, 6, 9, 13, 15];
 }

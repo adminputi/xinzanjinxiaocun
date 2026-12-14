@@ -29,13 +29,14 @@ if ($warehouseId) {
         FROM inventory GROUP BY product_id) i ON p.id=i.product_id ";
 }
 
-$countSql = "SELECT COUNT(*) $baseSql $where";
-$stmt = $pdo->prepare($countSql); $stmt->execute($params); $total = $stmt->fetchColumn();
-$pages = ceil($total/$perPage);
-
+// 低库存条件必须在 COUNT 之前并入：原来 COUNT 用的是全部商品，列表才是低库存，翻页会出现大量空页。
 if ($lowStock) {
     $where .= " AND COALESCE(i.quantity,0) <= p.min_stock AND p.min_stock > 0";
 }
+
+$countSql = "SELECT COUNT(*) $baseSql $where";
+$stmt = $pdo->prepare($countSql); $stmt->execute($params); $total = $stmt->fetchColumn();
+$pages = ceil($total/$perPage);
 
 $sql = "SELECT p.*, c.name as category_name, COALESCE(i.quantity,0) as stock_qty, COALESCE(i.avg_cost,0) as avg_cost $baseSql $where ORDER BY COALESCE(i.quantity,999999) ASC LIMIT $offset,$perPage";
 $stmt = $pdo->prepare($sql); $stmt->execute($params);

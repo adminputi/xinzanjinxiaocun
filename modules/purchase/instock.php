@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('purchase_instock');
 $pdo = getDB();
+require_once __DIR__ . '/../../includes/migration.php';
+run_migrations();
 $page = max(1, intval($_GET['page'] ?? 1));
 $search = $_GET['search'] ?? '';
 
@@ -18,7 +20,7 @@ $stmt->execute($params); $list = $stmt->fetchAll();
 $suppliers = get_options('suppliers','id','name','status=1');
 $warehouses = get_options('warehouses','id','name','status=1');
 $employees = get_options('users','id','real_name','status=1');
-$products = $pdo->query("SELECT id,sku,name,spec,purchase_price,(SELECT name FROM units WHERE id=unit_id) as unit_name FROM products WHERE status=1")->fetchAll();
+$products = $pdo->query("SELECT id,sku,name,spec,purchase_price,(SELECT name FROM units WHERE id=unit_id) as unit_name FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 // 从采购订单跳转过来的预填数据
 $fromOrder = null; $fromItems = [];

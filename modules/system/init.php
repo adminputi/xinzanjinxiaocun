@@ -1,8 +1,16 @@
 <?php
 require_once __DIR__ . '/../../includes/header.php';
-require_permission('system');
+// 系统初始化：会 TRUNCATE 业务表，默认仅管理员（check_permission 里 admin 直通，
+// 其他角色需在「角色权限」里显式勾选 system_init 才有）。
+// 走权限项而不是硬编码 admin，是为了将来要授权给别人时不用改代码
+require_permission('system_init');
 
 $pdo = getDB();
+// 回收站表可能还没建（老库升级时）；初始化页计数前先跑幂等迁移
+require_once __DIR__ . '/../../includes/migration.php';
+require_once __DIR__ . '/../../includes/recycle_bin.php';
+run_migrations();
+
 $success = '';
 $error = '';
 
@@ -21,6 +29,8 @@ $categories = [
     'loss'           => ['name' => '库存调整清空',      'icon' => 'alert-triangle', 'tables' => ['loss_orders', 'loss_items']],
     'finance'        => ['name' => '财务记录清空',      'icon' => 'dollar-sign',    'tables' => ['receipts', 'payments']],
     'logs'           => ['name' => '操作日志清空',      'icon' => 'file-text',      'tables' => ['operation_logs']],
+    // 回收站必须随系统初始化一起清空，否则 TRUNCATE 重置自增 ID 后旧快照会挂到新数据上
+    'recycle'        => ['name' => '回收站清空',        'icon' => 'trash',          'tables' => ['recycle_bin']],
 ];
 
 // 重新插入默认数据
@@ -37,20 +47,70 @@ function reinsert_defaults($pdo, $cat) {
     }
 }
 
+// ===== 二次确认（2026-10-31 新增）=====
+// 初始化会 TRUNCATE 业务表、不可回滚。原来只靠浏览器的 confirm() 拦一下 —— 那是纯前端的，
+// 直接构造 POST 请求就能完全绕过。所以真正的拦截至服务端：必须同时通过「确认文字」和
+// 「当前登录者的密码」，两样都对才执行，否则一律不动数据。
+// 失败按会话计数防爆破：连续 5 次锁 15 分钟（与售后追踪的密码验证同一套思路）。
+// 确认文字用英文 DELETE / DELETE ALL，避开中文输入法的全角、半角问题；
+// 「一键全部」危害更大，要求更长的词，形成强度分级。
+$initAttemptKey = 'init_attempts';
+$initAttempts = $_SESSION[$initAttemptKey] ?? ['count' => 0, 'time' => 0];
+if ($initAttempts['count'] >= 5 && (time() - $initAttempts['time']) >= 900) {
+    // 锁定期已过，重新给机会
+    unset($_SESSION[$initAttemptKey]);
+    $initAttempts = ['count' => 0, 'time' => 0];
+}
+$initLocked = ($initAttempts['count'] >= 5);
+
 // 执行初始化
 csrf_verify();
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
     $items = $_POST['items'] ?? [];
+    $needWord = 'DELETE';
 
     if ($action === 'all') {
         // 一键初始化：选中所有分类
         $items = array_keys($categories);
+        $needWord = 'DELETE ALL';
+    }
+
+    if ($initLocked) {
+        $error = '确认失败次数过多，请15分钟后再试';
+        $items = [];
+    } else {
+        // 确认文字忽略大小写与首尾空格，避免用户被输入法/大小写卡住
+        $confirmWord = strtoupper(trim($_POST['confirm_word'] ?? ''));
+        $confirmPwd  = $_POST['confirm_password'] ?? '';
+
+        // 校验的是【当前登录者自己】的密码 —— 谁操作谁负责，
+        // 也避免为了做这事而让多人共享 admin 密码
+        $pwdStmt = $pdo->prepare("SELECT password FROM users WHERE id=?");
+        $pwdStmt->execute([get_user_id()]);
+        $curHash = $pwdStmt->fetchColumn();
+        $pwdOk = $curHash && $confirmPwd !== '' && password_verify($confirmPwd, $curHash);
+
+        if ($confirmWord !== $needWord || !$pwdOk) {
+            $initAttempts['count']++;
+            $initAttempts['time'] = time();
+            $_SESSION[$initAttemptKey] = $initAttempts;
+            // 失败也要记日志：反复尝试清空数据库本身就是需要审计的行为，
+            // 只记成功的话，真出事了查不到是谁在试
+            add_log(get_user_id(), 'init_denied', 'system',
+                '系统初始化二次确认失败（已连续失败 ' . $initAttempts['count'] . ' 次）');
+            $left = max(0, 5 - $initAttempts['count']);
+            $error = '确认文字或登录密码不正确，未执行任何操作。'
+                . ($left > 0 ? '还剩 ' . $left . ' 次尝试机会。' : '尝试次数过多，请15分钟后再试。');
+            $items = [];
+        }
     }
 
     if (empty($items)) {
-        $error = '请至少选择一个初始化项目';
+        if (!$error) $error = '请至少选择一个初始化项目';
     } else {
+        // 二次确认通过，清空失败计数
+        unset($_SESSION[$initAttemptKey]);
         $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
         $cleared = [];
 
@@ -66,6 +126,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $error = "清空表 $table 失败，请查看系统日志";
                     break 2;
                 }
+            }
+            // 回收站隔离目录一并清理（TRUNCATE 只清表，文件还在会成旧世界残留）
+            if ($key === 'recycle') {
+                recycle_bin_delete_dir(recycle_bin_quarantine_dir());
             }
             // 重新插入默认数据（幂等操作）
             if (!empty($cat['reinsert'])) {
@@ -115,7 +179,9 @@ foreach ($categories as $key => $cat) {
         <h3 class="card-title"><i class="fa-solid fa-list-check"></i> 选择初始化项目</h3>
     </div>
     <div class="card-body">
-        <form id="initForm" method="post" onsubmit="return confirmInit()">
+        <?php // 回车/误触不该直接把表单发出去 —— 真正的提交只走 submitInit()，
+              // 它会先弹二次确认。form.submit() 不触发 onsubmit，所以这里 return false 安全 ?>
+        <form id="initForm" method="post" onsubmit="return false">
             <?= csrf_field() ?>
             <input type="hidden" name="action" id="initAction" value="selected">
 
@@ -140,12 +206,42 @@ foreach ($categories as $key => $cat) {
             </div>
 
             <div style="margin-top:24px;padding-top:20px;border-top:1px solid var(--gray-200);display:flex;gap:12px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-danger" onclick="initAll()">
+                <?php // 两个按钮都不直接提交：先弹二次确认（确认文字 + 登录密码）。
+                      // type 一律是 button —— 用 submit 的话误按回车就把表单发出去了 ?>
+                <button type="button" class="btn btn-danger" onclick="openInitConfirm('all')">
                     <i class="fa-solid fa-triangle-exclamation"></i> 一键初始化全部数据
                 </button>
-                <button type="submit" class="btn btn-primary">
+                <button type="button" class="btn btn-primary" onclick="openInitConfirm('selected')">
                     <i class="fa-solid fa-rotate-left"></i> 初始化选中项目
                 </button>
+            </div>
+
+            <?php // 二次确认弹窗：放在 <form> 内部，两个字段随表单一起 POST。
+                  // 密码框 autocomplete="off"，且关闭弹窗时清空，不留在 DOM 里 ?>
+            <div class="modal-overlay" id="initConfirmModal" style="display:none;">
+                <div class="modal modal-md">
+                    <div class="modal-header">
+                        <h3 class="modal-title" style="color:var(--danger);"><i class="fa-solid fa-triangle-exclamation"></i> 危险操作确认</h3>
+                        <button type="button" class="modal-close" onclick="closeInitConfirm()">&times;</button>
+                    </div>
+                    <div class="modal-body">
+                        <p style="color:var(--danger);font-weight:bold;margin-bottom:12px;">此操作将永久清空以下数据，不可恢复！</p>
+                        <div id="initConfirmList" style="background:var(--gray-100);border-radius:8px;padding:12px;margin-bottom:12px;font-size:13px;line-height:1.9;"></div>
+                        <div class="form-group" style="margin-bottom:12px;">
+                            <label class="form-label">确认文字</label>
+                            <input type="text" id="initConfirmWord" name="confirm_word" class="form-control" autocomplete="off" spellcheck="false">
+                            <small style="color:var(--gray-500);">请输入 <strong id="initNeedWord">DELETE</strong>（不区分大小写）</small>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">您的登录密码</label>
+                            <input type="password" id="initConfirmPwd" name="confirm_password" class="form-control" autocomplete="off" placeholder="请输入当前登录账号的密码">
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline" onclick="closeInitConfirm()">取消</button>
+                        <button type="button" class="btn btn-danger" onclick="submitInit()"><i class="fa-solid fa-rotate-left"></i> 确认执行</button>
+                    </div>
+                </div>
             </div>
         </form>
     </div>
@@ -169,29 +265,66 @@ function selectAll(checked) {
     });
 }
 
-function initAll() {
-    if (!confirm('⚠️ 确定要一键初始化全部数据吗？\n\n此操作将清空除用户/角色/设置外的所有数据，且不可恢复！\n\n建议先备份数据库。')) {
-        return false;
-    }
-    if (!confirm('再次确认：所有商品、仓库、客户、供应商、采购、销售、库存、财务等数据将被永久删除！\n\n是否继续？')) {
-        return false;
-    }
-    document.getElementById('initAction').value = 'all';
-    document.getElementById('initForm').submit();
-    return true;
+// ===== 二次确认弹窗 =====
+// ⚠️ 这里的校验只是交互体验。真正的拦截至服务端（init.php 的 POST 处理里做密码校验）——
+//    浏览器 confirm() 挡不住直接构造的 POST 请求，所以不能用它当保险，这里也不用它了
+function escInitHtml(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+function openInitConfirm(mode) {
+    var boxes = (mode === 'all')
+        ? document.querySelectorAll('.init-checkbox')
+        : document.querySelectorAll('.init-checkbox:checked');
+    if (boxes.length === 0) { alert('请至少选择一个初始化项目'); return; }
+
+    // 把即将清空的项目连同各自记录数列出来：只说「不可恢复」的话，
+    // 用户其实不知道自己要删掉多少东西，误点全选的概率就高
+    var html = '', total = 0;
+    boxes.forEach(function(cb) {
+        var label = cb.parentElement;
+        var name = label.querySelector('strong') ? label.querySelector('strong').textContent : '';
+        var small = label.querySelector('small') ? label.querySelector('small').textContent : '';
+        var m = String(small).match(/(\d+)/);
+        if (m) total += parseInt(m[1], 10);
+        html += '<div>' + escInitHtml(name) + ' <small style="color:var(--gray-500);">' + escInitHtml(small) + '</small></div>';
+    });
+    html += '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--gray-300);">'
+          + '<strong>合计 ' + boxes.length + ' 个分类、约 ' + total + ' 条记录</strong></div>';
+
+    document.getElementById('initConfirmList').innerHTML = html;
+    document.getElementById('initAction').value = mode;
+
+    // 「一键全部」危害更大，要求输入更长的确认词，形成强度分级
+    var needWord = (mode === 'all') ? 'DELETE ALL' : 'DELETE';
+    document.getElementById('initNeedWord').textContent = needWord;
+    document.getElementById('initConfirmWord').placeholder = needWord;
+    document.getElementById('initConfirmWord').value = '';
+    document.getElementById('initConfirmPwd').value = '';
+
+    document.getElementById('initConfirmModal').style.display = 'flex';
+    setTimeout(function(){ document.getElementById('initConfirmWord').focus(); }, 100);
 }
 
-function confirmInit() {
-    var checked = document.querySelectorAll('.init-checkbox:checked');
-    if (checked.length === 0) {
-        alert('请至少选择一个初始化项目');
-        return false;
-    }
-    var names = [];
-    checked.forEach(function(cb) { names.push(cb.parentElement.querySelector('strong').textContent); });
-    document.getElementById('initAction').value = 'selected';
-    return confirm('确定要初始化以下项目吗？\n\n' + names.join('\n') + '\n\n此操作不可恢复！');
+function closeInitConfirm() {
+    document.getElementById('initConfirmModal').style.display = 'none';
+    // 关掉就把密码清掉，别留在 DOM 里
+    document.getElementById('initConfirmPwd').value = '';
 }
+
+function submitInit() {
+    var mode = document.getElementById('initAction').value;
+    var needWord = (mode === 'all') ? 'DELETE ALL' : 'DELETE';
+    var word = document.getElementById('initConfirmWord').value.trim().toUpperCase();
+    var pwd = document.getElementById('initConfirmPwd').value;
+    if (word !== needWord) { alert('确认文字不正确，请输入 ' + needWord); return; }
+    if (!pwd) { alert('请输入您的登录密码'); return; }
+    // form.submit() 不触发 onsubmit（那边是 return false），所以这里能正常提交
+    document.getElementById('initForm').submit();
+}
+
+// 点遮罩空白处关闭
+document.getElementById('initConfirmModal').addEventListener('click', function(e){
+    if (e.target === this) closeInitConfirm();
+});
 </script>
 
 <style>

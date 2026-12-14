@@ -7,33 +7,71 @@ $pdo = getDB();
 $page = max(1, intval($_GET['page'] ?? 1));
 $perPage = ITEMS_PER_PAGE; $offset = ($page-1)*$perPage;
 
+// 关键词搜索（2026-10-31 新增）：追踪码多了以后光靠翻页找不到，
+// 尤其是客户打来电话说「我的货到哪了」却报不出追踪码时，必须能按姓名/电话反查。
+// 匹配范围刻意放宽到 6 个字段：
+//   追踪码 / 出库单号 / 客户姓名 / 客户电话 / 接货人姓名 / 接货人电话
+// 后两个是因为实际收货的往往是工地、门店、司机，不是客户本人 —— 只按客户查会漏
+$search = trim($_GET['search'] ?? '');
+$searchWhere = ''; $searchParams = [];
+if ($search !== '') {
+    $kw = '%' . $search . '%';
+    $searchWhere = " AND (tc.tracking_no LIKE ? OR o.bill_no LIKE ? OR c.name LIKE ?"
+        . " OR c.phone LIKE ? OR o.receiver_name LIKE ? OR o.receiver_phone LIKE ?)";
+    $searchParams = [$kw, $kw, $kw, $kw, $kw, $kw];
+}
+
+// ?view=<追踪码ID>：从别处（如客户详情的订单行）跳进来后直接弹出详情，
+// 省得用户还要在列表里再找一遍、再点一次「查看追踪信息」
+$viewId = intval($_GET['view'] ?? 0);
+// ⚠️ 这个参数是用户可以手工改的，渲染前必须校验归属：
+//    ajax.php 的 get_tracking 只按 id 查、本身不做归属校验。列表靠 tracking_scope_where()
+//    有隔离，但绕过列表直接传任意 id，就能看到不属于自己客户的追踪码。
+//    这里用与列表同一套口径的 tracking_owner_ok() 卡一道（admin / tracking_all 放行）
+if ($viewId > 0 && !tracking_owner_ok($pdo, $viewId)) {
+    $viewId = 0;
+}
+
 // 数据隔离：除管理员 / 拥有 tracking_all 的角色外，只能看到「归属自己客户」的追踪码
 $scope = tracking_scope_where();
 $scopeJoin = " LEFT JOIN sales_outstocks o ON o.id = tc.outstock_id LEFT JOIN customers c ON c.id = o.customer_id";
 
-$totalStmt = $pdo->prepare("SELECT COUNT(*) FROM tracking_codes tc" . $scopeJoin . " WHERE 1=1" . $scope['where']);
-$totalStmt->execute($scope['params']);
+// 参数顺序必须跟着 SQL 里占位符出现的顺序：先 scope 条件、再搜索条件
+$allParams = array_merge($scope['params'], $searchParams);
+
+$totalStmt = $pdo->prepare("SELECT COUNT(*) FROM tracking_codes tc" . $scopeJoin . " WHERE 1=1" . $scope['where'] . $searchWhere);
+$totalStmt->execute($allParams);
 $total = $totalStmt->fetchColumn();
 $pages = ceil($total/$perPage);
 
-$listStmt = $pdo->prepare("SELECT tc.*, s.name as status_name FROM tracking_codes tc
+// 出库单/客户信息直接复用上面已有的 JOIN，避免列表逐行再查一次（原 N+1-A）
+$listStmt = $pdo->prepare("SELECT tc.*, s.name as status_name,
+    COALESCE(o.bill_no,'-') as outstock_bill_no,
+    COALESCE(o.customer_id,0) as customer_id,
+    COALESCE(c.name,'-') as customer_name,
+    COALESCE(c.phone,'') as customer_phone
+  FROM tracking_codes tc
     LEFT JOIN tracking_statuses s ON tc.status_id = s.id" . $scopeJoin . "
-    WHERE 1=1" . $scope['where'] . " ORDER BY tc.id DESC LIMIT $offset,$perPage");
-$listStmt->execute($scope['params']);
+    WHERE 1=1" . $scope['where'] . $searchWhere . " ORDER BY tc.id DESC LIMIT $offset,$perPage");
+$listStmt->execute($allParams);
 $list = $listStmt->fetchAll();
 
-// 获取每条追踪码的出库单和客户信息
+// 追踪产品：一次批量聚合替代逐行查询（原 N+1-B），表达式与兜底口径保持原样
+$productMap = [];
+$trackingIds = array_column($list, 'id');
+if ($trackingIds) {
+    $phProducts = implode(',', array_fill(0, count($trackingIds), '?'));
+    $stProduct = $pdo->prepare("SELECT tracking_id,
+        GROUP_CONCAT(CONCAT(product_name,' ×',quantity) SEPARATOR ', ') as product_list
+        FROM tracking_code_items WHERE tracking_id IN ($phProducts) GROUP BY tracking_id");
+    $stProduct->execute(array_values($trackingIds));
+    foreach ($stProduct->fetchAll() as $rProduct) {
+        $productMap[intval($rProduct['tracking_id'])] = $rProduct['product_list'];
+    }
+}
 foreach ($list as &$item) {
-    $os = $pdo->prepare("SELECT o.bill_no as outstock_bill_no, o.customer_id, c.name as customer_name FROM sales_outstocks o LEFT JOIN customers c ON o.customer_id=c.id WHERE o.id=?");
-    $os->execute([$item['outstock_id']]);
-    $osInfo = $os->fetch();
-    $item['outstock_bill_no'] = $osInfo['outstock_bill_no'] ?? '-';
-    $item['customer_name'] = $osInfo['customer_name'] ?? '-';
-
-    // 获取追踪产品名称列表
-    $products = $pdo->prepare("SELECT GROUP_CONCAT(CONCAT(product_name,' ×',quantity) SEPARATOR ', ') as product_list FROM tracking_code_items WHERE tracking_id=?");
-    $products->execute([$item['id']]);
-    $item['product_list'] = $products->fetchColumn() ?: ($item['products_type']==='all'?'全部商品':'选中商品');
+    $productList = $productMap[intval($item['id'])] ?? null;
+    $item['product_list'] = $productList ?: ($item['products_type']==='all' ? '全部商品' : '选中商品');
 }
 unset($item);
 
@@ -50,6 +88,14 @@ $employees = get_options('users','id','real_name','status=1');
     </div>
 </div>
 
+<?php // 搜索框：追踪码本身是一串无意义的编号，客户来电时通常报不出码，
+      // 只能凭姓名或电话反查，所以关键词要能同时命中客户与接货人 ?>
+<form class="filter-bar" method="get">
+    <div class="search-box"><i class="fa-solid fa-search"></i><input type="text" name="search" class="form-control" placeholder="搜索追踪码 / 出库单号 / 客户姓名、电话 / 接货人" value="<?=htmlspecialchars($search)?>"></div>
+    <button type="submit" class="btn btn-primary btn-sm">查询</button>
+    <?php if ($search !== ''): ?><a href="list.php" class="btn btn-outline btn-sm">清除</a><?php endif; ?>
+</form>
+
 <div class="card"><div class="card-body" style="padding:0;"><div class="table-container">
 <table>
 <thead><tr>
@@ -62,7 +108,7 @@ $employees = get_options('users','id','real_name','status=1');
     <td><strong><?=htmlspecialchars($item['tracking_no'])?></strong></td>
     <td><a href="../sales/outstock_view.php?id=<?=$item['outstock_id']?>" target="_blank" style="color:var(--primary);text-decoration:underline;"><?=htmlspecialchars($item['outstock_bill_no'])?></a></td>
     <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="<?=htmlspecialchars($item['product_list'])?>"><?=htmlspecialchars($item['product_list'])?></td>
-    <td><?=htmlspecialchars($item['customer_name'])?></td>
+    <td><?=customer_link($item['customer_id'] ?? 0, $item['customer_name'])?><?php if ($item['customer_phone'] !== ''): ?><br><small style="color:var(--gray-500);"><?=htmlspecialchars($item['customer_phone'])?></small><?php endif; ?></td>
     <td><span class="badge badge-info"><?=htmlspecialchars($item['status_name']?:'未设置')?></span></td>
     <td><?=$item['created_at']?></td>
     <td>
@@ -79,12 +125,14 @@ $employees = get_options('users','id','real_name','status=1');
     </td>
 </tr>
 <?php endforeach; else: ?>
-<tr><td colspan="8"><div class="empty-state"><i class="fa-solid fa-qrcode"></i><p>暂无追踪码，请先生成</p></div></td></tr>
+<?php // 搜不到和本来就没有是两回事：前者要提示换个关键词，别让人以为系统里没数据 ?>
+<tr><td colspan="8"><div class="empty-state"><i class="fa-solid fa-qrcode"></i><p><?= $search !== '' ? '没有匹配的追踪码，换个关键词试试' : '暂无追踪码，请先生成' ?></p></div></td></tr>
 <?php endif; ?>
 </tbody>
 </table></div></div></div>
 
-<?php if($pages>1): ?><div class="pagination"><span class="info">共<?=$total?>条/<?=$pages?>页</span><?php for($i=1;$i<=$pages;$i++): ?><a href="?page=<?=$i?>" class="<?=$i==$page?'active':''?>"><?=$i?></a><?php endfor; ?></div><?php endif; ?>
+<?php // 翻页必须带上关键词，否则点第二页会丢失搜索条件、又回到全量列表 ?>
+<?php if($pages>1): ?><div class="pagination"><span class="info">共<?=$total?>条/<?=$pages?>页</span><?php for($i=1;$i<=$pages;$i++): ?><a href="?page=<?=$i?><?= $search !== '' ? '&search=' . urlencode($search) : '' ?>" class="<?=$i==$page?'active':''?>"><?=$i?></a><?php endfor; ?></div><?php endif; ?>
 
 <!-- 二维码弹窗 -->
 <div class="modal-overlay" id="qrModal"><div class="modal modal-sm"><div class="modal-header"><h3 class="modal-title">追踪码二维码</h3><button class="modal-close" onclick="closeModal('qrModal')">&times;</button></div>
@@ -903,5 +951,12 @@ function showImageLightbox(src){
     document.getElementById('imgLightboxImg').src = src;
     openModal('imgLightbox');
 }
+
+<?php // 带 ?view=<追踪码ID> 进来时直接弹出详情：客户详情的订单行点追踪码就走这条路，
+      // 否则用户跳过来还得自己在列表里再找一遍、再点一次「查看追踪信息」。
+      // viewInfo 是函数声明（会提升），放在末尾调用没问题 ?>
+<?php if ($viewId > 0): ?>
+document.addEventListener('DOMContentLoaded', function(){ viewInfo(<?=intval($viewId)?>); });
+<?php endif; ?>
 </script>
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>

@@ -8,6 +8,16 @@ $isAdmin = (get_user_role() === 'admin');
 $userId = get_user_id();
 // 是否有编辑跟进记录的权限（管理员恒为 true，其他角色需在角色管理中勾选 crm_followup_edit）
 $canEditFollowup = check_permission('crm_followup_edit');
+// 是否有销售报价权限：没勾 sales_quote 的人不显示「新建报价」按钮，也没有「销售报价」Tab
+$canQuote = check_permission('sales_quote');
+// 报价 Tab 里「已转订单/合同」要跳 sales/order_view.php 和 sales/contract_view.php，
+// 这两个页面各自要求 sales_order / sales_contract 权限。没有对应权限时把链接降级成纯编号文本 ——
+// 否则会给出链接、点进去才报「无权限」，白白坑人一次
+$canOrder    = check_permission('sales_order');
+$canContract = check_permission('sales_contract');
+// 追踪码：订单行要显示追踪码并跳到售后追踪模块。没有 tracking_view 权限的人不给链接
+// （点进去会报无权限），与上面「没权限就降级成纯文本」同一套思路，避免白白坑人一次
+$canTracking = check_tracking_perm(false);
 $id = intval($_GET['id'] ?? 0);
 if (!$id) die('缺少客户ID');
 
@@ -25,6 +35,14 @@ $stmt->execute([$id]);
 $cust = $stmt->fetch();
 if (!$cust) die('客户不存在');
 
+// 归属校验（2026-11-06 口径，2026-11-25 接入 crm_view_all）：管理员/勾了 crm_view_all 的角色可看全部；
+// 客户归属人可看；公海客户（无归属人）谁都能看（不然没法认领）；客户被转移给别人后，
+// 原业务员翻历史单据点客户名进来 → 拒绝。列表里的客户名链接照常显示（有 crm_customer_view 就给链接），拦截只发生在这一道
+$ownerId = intval($cust['owner_id'] ?? 0);
+if (!check_crm_all() && $ownerId !== 0 && $ownerId !== $userId) {
+    die('无权限查看该客户：客户归属人为其他业务员。如确需查看，请联系管理员。');
+}
+
 // 应收余额改用统一口径：订单总额 - 已收 + 期初应收 - 已确认退货
 // 与首页看板、应收应付、账龄分析、客户对账保持一致
 $arRows = get_ar_by_customer($id);
@@ -32,8 +50,7 @@ $cust['ar_balance'] = $arRows ? $arRows[0]['balance'] : 0;
 
 // 跟进记录
 $followups = $pdo->prepare("SELECT f.*, u.real_name as user_name, ue.real_name as updated_by_name,
-    (SELECT MIN(f2.created_at) FROM customer_followups f2
-      WHERE f2.customer_id = f.customer_id AND f2.created_at > f.next_follow_at) AS done_after_at
+    " . sql_follow_done_after() . " AS done_after_at
     FROM customer_followups f LEFT JOIN users u ON f.user_id=u.id LEFT JOIN users ue ON f.updated_by=ue.id WHERE f.customer_id=? ORDER BY f.created_at DESC");
 $followups->execute([$id]);
 $followupList = $followups->fetchAll();
@@ -42,6 +59,53 @@ $followupList = $followups->fetchAll();
 $orders = $pdo->prepare("SELECT * FROM sales_orders WHERE customer_id=? ORDER BY id DESC");
 $orders->execute([$id]);
 $orderList = $orders->fetchAll();
+
+// 订单 → 追踪码（2026-10-31 新增）：客户详情的订单行要直接看到追踪码。
+// ⚠️ 一张订单可能分多次出库、每次各生成一个追踪码，所以是【一对多】，
+//    这里一次性取回该客户所有订单的追踪码，避免逐单查询把首屏拖慢
+// 追踪码同时记了 order_id 与 outstock_id：正常以 order_id 为准；
+// 少数老数据生成时没带出 order_id（=0），用第二支查询经出库单反查兜底
+$orderTracking = [];
+if ($canTracking && $orderList) {
+    $oidList = array_map('intval', array_column($orderList, 'id'));
+    $ph = implode(',', array_fill(0, count($oidList), '?'));
+    $tkStmt = $pdo->prepare(
+        "SELECT order_id, id, tracking_no FROM ("
+        . "  SELECT tc.order_id AS order_id, tc.id AS id, tc.tracking_no AS tracking_no"
+        . "  FROM tracking_codes tc WHERE tc.order_id IN ($ph)"
+        . "  UNION"
+        . "  SELECT o2.order_id AS order_id, tc2.id AS id, tc2.tracking_no AS tracking_no"
+        . "  FROM tracking_codes tc2 JOIN sales_outstocks o2 ON o2.id = tc2.outstock_id"
+        . "  WHERE IFNULL(tc2.order_id,0) = 0 AND o2.order_id IN ($ph)"
+        . ") t ORDER BY t.id DESC"
+    );
+    $tkStmt->execute(array_merge($oidList, $oidList));
+    foreach ($tkStmt->fetchAll() as $tk) {
+        $orderTracking[intval($tk['order_id'])][] = [
+            'id' => intval($tk['id']),
+            'no' => $tk['tracking_no'],
+        ];
+    }
+}
+
+// 销售报价（Tab 用）
+//   数据范围刻意选「该客户全部报价单」，不按制单人过滤 —— 这里与 quote.php 列表
+//   「非 admin 只看自己建的」不一致，是 2026-10-16 确认的取舍：能进这个客户详情页本身就说明
+//   有权看这个客户，客户视角应当完整，不该因为单不是自己开的就看不见
+//   查询限制最近 N 条：详情页是每次打开都要查，遇到大客户有几百张报价会拖慢首屏，
+//   多余的靠「查看全部」跳到 quote.php 列表去翻
+$QUOTE_TAB_LIMIT = 20;
+$quoteTotalStmt = $pdo->prepare("SELECT COUNT(*) FROM sales_quotes WHERE customer_id=?");
+$quoteTotalStmt->execute([$id]);
+$quoteTotal = (int)$quoteTotalStmt->fetchColumn();
+// q.* 自带 order_id / contract_id，够拼跳转链接；JOIN 只为了拿单号和合同号
+$quotes = $pdo->prepare("SELECT q.*, so.bill_no as order_bill_no, ct.contract_no
+    FROM sales_quotes q
+    LEFT JOIN sales_orders so ON q.order_id=so.id
+    LEFT JOIN sales_contracts ct ON q.contract_id=ct.id
+    WHERE q.customer_id=? ORDER BY q.id DESC LIMIT " . $QUOTE_TAB_LIMIT);
+$quotes->execute([$id]);
+$quoteList = $quotes->fetchAll();
 
 // 转移记录
 $transfers = $pdo->prepare("SELECT t.*, fu.real_name as from_name, tu.real_name as to_name, o.real_name as operator_name FROM customer_transfer_logs t LEFT JOIN users fu ON t.from_user_id=fu.id LEFT JOIN users tu ON t.to_user_id=tu.id LEFT JOIN users o ON t.operator_id=o.id WHERE t.customer_id=? ORDER BY t.created_at DESC");
@@ -53,6 +117,9 @@ $users = $pdo->query("SELECT id,real_name FROM users WHERE status=1 ORDER BY rea
 $sources = $pdo->query("SELECT * FROM customer_sources WHERE status=1 ORDER BY sort_order")->fetchAll();
 $statusLabels = ['draft'=>'草稿','confirmed'=>'已锁定','shipped'=>'已出库','partial'=>'部分','completed'=>'已完成','cancelled'=>'已取消'];
 $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','partial'=>'warning','completed'=>'success','cancelled'=>'danger'];
+// 报价单状态：口径照抄 modules/sales/quote.php:56-57，两处文案必须一致，别各自翻译
+$quoteStatusLabels = ['draft'=>'可编辑','quoted'=>'已转订单','contracted'=>'已转合同','withdrawn'=>'已撤回'];
+$quoteStatusBadges = ['draft'=>'warning','quoted'=>'info','contracted'=>'primary','withdrawn'=>'gray'];
 ?>
 
 <div class="page-header">
@@ -102,6 +169,9 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
         <!-- 操作按钮 -->
         <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--gray-200);display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-primary" onclick="showFollowupModal(<?=$cust['id']?>,'<?=htmlspecialchars(addslashes($cust['name']))?>')"><i class="fa-solid fa-comment-dots"></i> 添加跟进</button>
+            <?php if ($canQuote): ?>
+            <a href="../sales/quote_form.php?customer_id=<?=$cust['id']?>" class="btn btn-primary"><i class="fa-solid fa-file-signature"></i> 新建报价</a>
+            <?php endif; ?>
             <a href="../sales/order_form.php?customer_id=<?=$cust['id']?>" class="btn btn-primary"><i class="fa-solid fa-file-invoice-dollar"></i> 新建销售订单</a>
             <?php if ($cust['owner_id'] == $userId && !$cust['in_pool']): ?>
             <button class="btn btn-outline" style="color:var(--warning);" onclick="toPool(<?=$cust['id']?>,'<?=htmlspecialchars(addslashes($cust['name']))?>')"><i class="fa-solid fa-water"></i> 归入公海</button>
@@ -135,6 +205,9 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
 
 <div class="tab-nav">
     <a href="#tab-followups" class="active" onclick="switchTab('followups',event)">跟进记录</a>
+    <?php if ($canQuote): ?>
+    <a href="#tab-quotes" onclick="switchTab('quotes',event)">销售报价</a>
+    <?php endif; ?>
     <a href="#tab-orders" onclick="switchTab('orders',event)">销售订单</a>
     <a href="#tab-transfers" onclick="switchTab('transfers',event)">转移记录</a>
 </div>
@@ -152,14 +225,14 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
                 <span class="badge badge-<?=$f['result']=='已成交'?'success':($f['result']=='有意向'?'primary':($f['result']=='无意向'?'danger':'warning'))?>"><?=$f['result']?></span>
                 <?php if ($f['next_follow_at']): ?>
                 <?php $fSt = follow_plan_status($f['next_follow_at'], $f['result'], $f['done_after_at'] ?? null); ?>
-                <span style="font-size:12px;color:<?=$fSt['state']==='overdue'?'var(--danger);font-weight:600':'var(--gray-500)'?>;">计划下次跟进：<?=format_datetime_short($f['next_follow_at'])?><?php if ($fSt['state'] === 'overdue'): ?>（已逾期<?=$fSt['days']>0?$fSt['days'].'天':''?>）<?php elseif ($fSt['state'] === 'late_done'): ?>（<?=$fSt['days']>0?'逾期'.$fSt['days'].'天后跟进':'当天已跟进'?>）<?php endif; ?></span>
+                <span style="font-size:12px;color:<?=$fSt['state']==='overdue'?'var(--danger);font-weight:600':($fSt['state']==='done'?follow_done_color($fSt['days']):'var(--gray-500)')?>;">计划下次跟进：<?=format_datetime_short($f['next_follow_at'])?><?php if ($fSt['state'] === 'overdue'): ?>（已逾期<?=$fSt['days']>0?$fSt['days'].'天':''?>）<?php elseif ($fSt['state'] === 'done'): ?>（<?=follow_done_label($fSt['days'])?>）<?php endif; ?></span>
                 <?php endif; ?>
                 <?php if ($canEditFollowup): ?>
                 <button class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:12px;" onclick="editFollowup(<?=$f['id']?>)" title="编辑此跟进"><i class="fa-solid fa-pen"></i> 编辑</button>
                 <?php endif; ?>
             </div>
             <?php if ($f['attachment']): ?>
-            <div style="margin-top:4px;">📎 <a href="../../<?=htmlspecialchars($f['attachment'])?>" target="_blank" download="<?=htmlspecialchars($f['attachment_name'] ?? '')?>" title="<?=htmlspecialchars($f['attachment_name'] ?? '')?>"><?=htmlspecialchars($f['attachment_name'] ?? '') ?: '查看附件'?></a></div>
+            <div style="margin-top:4px;"><?= attachment_html($f['attachment'], $f['attachment_name'] ?? '') ?></div>
             <?php endif; ?>
             <?php if (!empty($f['updated_by'])): ?>
             <div style="font-size:12px;color:var(--gray-400);margin-top:2px;"><i class="fa-solid fa-pen"></i> 由 <?=htmlspecialchars($f['updated_by_name'] ?: ('用户#'.$f['updated_by']))?> 修改于 <?=$f['updated_at']?></div>
@@ -173,11 +246,41 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
     </div>
 </div>
 
+<!-- 销售报价 -->
+<div class="card tab-panel" id="tab-quotes">
+    <div class="card-body" style="padding:0;">
+    <div class="table-container"><table>
+    <thead><tr><th>单号</th><th>日期</th><th>金额</th><th>状态</th><th>已转订单·合同</th><th>操作</th></tr></thead>
+    <tbody>
+    <?php if ($quoteList): foreach($quoteList as $q): ?>
+    <tr>
+        <td><a href="../sales/quote_view.php?id=<?=$q['id']?>"><strong><?=htmlspecialchars($q['bill_no'])?></strong></a></td>
+        <td><?=htmlspecialchars($q['quote_date'] ?: '-')?></td>
+        <td><strong>¥<?=format_money($q['total_amount'])?></strong></td>
+        <td><span class="badge badge-<?=$quoteStatusBadges[$q['status']]??'gray'?>"><?=$quoteStatusLabels[$q['status']]??htmlspecialchars($q['status'])?></span></td>
+        <td><?php if ($q['order_bill_no'] && $canOrder): ?>
+            <a href="../sales/order_view.php?id=<?=$q['order_id']?>"><?=htmlspecialchars($q['order_bill_no'])?></a>
+            <?php elseif ($q['contract_no'] && $canContract): ?>
+            <a href="../sales/contract_view.php?id=<?=$q['contract_id']?>"><?=htmlspecialchars($q['contract_no'])?></a>
+            <?php else: ?><?=htmlspecialchars($q['order_bill_no'] ?: ($q['contract_no'] ?: '-'))?><?php endif; ?></td>
+        <td><a href="../sales/quote_view.php?id=<?=$q['id']?>" class="btn btn-sm btn-outline">查看</a></td>
+    </tr>
+    <?php endforeach; else: ?>
+    <tr><td colspan="6"><div class="empty-state"><i class="fa-solid fa-file-signature"></i><p>暂无销售报价</p></div></td></tr>
+    <?php endif; ?>
+    </tbody></table></div></div>
+    <?php if ($quoteTotal > count($quoteList)): ?>
+    <div style="padding:12px 16px;text-align:center;border-top:1px solid var(--gray-200);">
+        <a href="../sales/quote.php?search=<?=urlencode($cust['name'])?>" class="btn btn-sm btn-outline">查看全部 <?=$quoteTotal?> 条报价单</a>
+    </div>
+    <?php endif; ?>
+</div>
+
 <!-- 销售订单 -->
 <div class="card tab-panel" id="tab-orders">
     <div class="card-body" style="padding:0;">
     <div class="table-container"><table>
-    <thead><tr><th>单号</th><th>日期</th><th>金额</th><th>已收</th><th>状态</th><th>操作</th></tr></thead>
+    <thead><tr><th>单号</th><th>日期</th><th>金额</th><th>已收</th><th>状态</th><?php if ($canTracking): ?><th>追踪码</th><?php endif; ?><th>操作</th></tr></thead>
     <tbody>
     <?php if ($orderList): foreach($orderList as $o): ?>
     <tr>
@@ -186,10 +289,24 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
         <td>¥<?=format_money($o['total_amount'])?></td>
         <td>¥<?=format_money($o['received_amount'])?></td>
         <td><span class="badge badge-<?=$statusBadges[$o['status']]??'gray'?>"><?=$statusLabels[$o['status']]??$o['status']?></span></td>
+        <?php if ($canTracking): ?>
+        <?php // 一单可能对应多个追踪码（分几次出库就各有其一），逐个竖排。
+              // 点击跳售后追踪列表并带 view 参数，进页面后自动弹出该追踪码详情 ——
+              // 这样不用在 CRM 里重复实现一套详情渲染，追踪信息的展示始终只有一份 ?>
+        <td>
+        <?php if (!empty($orderTracking[$o['id']])): ?>
+            <?php foreach ($orderTracking[$o['id']] as $tk): ?>
+            <a href="../after_sales/list.php?view=<?=$tk['id']?>" target="_blank" style="color:var(--primary);text-decoration:underline;" title="查看追踪码详情"><?=htmlspecialchars($tk['no'])?></a><br>
+            <?php endforeach; ?>
+        <?php else: ?>
+            <span style="color:var(--gray-400);" title="该订单尚未生成追踪码">—</span>
+        <?php endif; ?>
+        </td>
+        <?php endif; ?>
         <td><a href="../sales/order_view.php?id=<?=$o['id']?>" class="btn btn-sm btn-outline">查看</a></td>
     </tr>
     <?php endforeach; else: ?>
-    <tr><td colspan="6"><div class="empty-state"><i class="fa-solid fa-file-invoice-dollar"></i><p>暂无销售订单</p></div></td></tr>
+    <tr><td colspan="<?= 6 + ($canTracking ? 1 : 0) ?>"><div class="empty-state"><i class="fa-solid fa-file-invoice-dollar"></i><p>暂无销售订单</p></div></td></tr>
     <?php endif; ?>
     </tbody></table></div></div>
 </div>
@@ -258,7 +375,7 @@ $statusBadges = ['draft'=>'warning','confirmed'=>'info','shipped'=>'success','pa
                 <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick(this.closest('.form-group').querySelector('[name=next_follow_at]'),7)">一周后 09:00</button>
                 <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick(this.closest('.form-group').querySelector('[name=next_follow_at]'),null)">清除</button>
             </div>
-            <small style="color:var(--gray-500);">留空表示暂不计划下次跟进</small>
+            <small style="color:var(--gray-500);">留空表示暂不计划下次跟进；不能填写早于当前的时间</small>
         </div>
     </div>
 </div>

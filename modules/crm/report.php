@@ -13,10 +13,10 @@ $dateFrom = $_GET['date_from'] ?? date('Y-m-01');
 $dateTo = $_GET['date_to'] ?? date('Y-m-d');
 $ownerId = intval($_GET['owner_id'] ?? 0);
 
-// 用户过滤条件
+// 用户过滤条件（2026-11-25：勾了 crm_view_all 的角色同 admin 口径，可按归属筛选全部）
 $userWhere = '';
 $userParams = [];
-if (!$isAdmin) {
+if (!check_crm_all()) {
     $userWhere = " AND owner_id=?";
     $userParams = [$userId];
 } elseif ($ownerId > 0) {
@@ -27,7 +27,7 @@ if (!$isAdmin) {
 // 跟进过滤条件（按user_id）
 $followUserWhere = '';
 $followUserParams = [];
-if (!$isAdmin) {
+if (!check_crm_all()) {
     $followUserWhere = " AND user_id=?";
     $followUserParams = [$userId];
 } elseif ($ownerId > 0) {
@@ -56,7 +56,7 @@ $dealCount = $stmt->fetchColumn();
 
 $salesWhere = " AND so.employee_id=?";
 $salesParams = [$dateFrom, $dateTo.' 23:59:59'];
-if (!$isAdmin) {
+if (!check_crm_all()) {
     $salesParams[] = $userId;
 } elseif ($ownerId > 0) {
     $salesParams[] = $ownerId;
@@ -95,7 +95,7 @@ $users = $pdo->query("SELECT id,real_name FROM users WHERE status=1 ORDER BY rea
 <form class="filter-bar" method="get">
     <label>从 <input type="date" name="date_from" value="<?=$dateFrom?>" class="form-control" style="width:140px;"></label>
     <label>到 <input type="date" name="date_to" value="<?=$dateTo?>" class="form-control" style="width:140px;"></label>
-    <?php if ($isAdmin): ?>
+    <?php if (check_crm_all()): ?>
     <select name="owner_id" class="form-control" style="width:130px;">
         <option value="0">全部经理</option>
         <?php foreach($users as $u): ?><option value="<?=$u['id']?>" <?=$ownerId==$u['id']?'selected':''?>><?=htmlspecialchars($u['real_name'])?></option><?php endforeach; ?>

@@ -149,14 +149,12 @@ $page = max(1, intval($_GET['page'] ?? 1));
 $perPage = ITEMS_PER_PAGE; $offset = ($page - 1) * $perPage;
 $total = $pdo->query("SELECT COUNT(*) FROM loss_orders")->fetchColumn();
 $pages = ceil($total / $perPage);
-// has_plus：单据里是否有「加库存」的行。有的话不允许撤回（成本无法精确还原）
-$list = $pdo->query("SELECT l.*, w.name as warehouse_name,
-        EXISTS(SELECT 1 FROM loss_items li WHERE li.loss_id=l.id AND COALESCE(li.actual_diff, li.quantity) > 0) as has_plus
+$list = $pdo->query("SELECT l.*, w.name as warehouse_name
     FROM loss_orders l LEFT JOIN warehouses w ON l.warehouse_id=w.id
     ORDER BY l.id DESC LIMIT $offset,$perPage")->fetchAll();
 
 $warehouses = get_options('warehouses', 'id', 'name', 'status=1');
-$products = $pdo->query("SELECT id,sku,name,purchase_price FROM products WHERE status=1")->fetchAll();
+$products = $pdo->query("SELECT id,sku,name,purchase_price FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 // 编辑时加载数据
 $editData = null; $editItems = [];
@@ -208,11 +206,7 @@ require_once __DIR__ . '/../../includes/header.php';
         <a href="?edit=<?=$item['id']?>" class="btn btn-sm btn-outline" title="编辑"><i class="fa-solid fa-pen"></i></a>
         <?php endif; ?>
         <?php if ($item['status'] === 'confirmed'): ?>
-        <?php if (intval($item['has_plus']) === 1): ?>
-        <span class="btn btn-sm btn-outline" style="opacity:.5;cursor:not-allowed;" title="含盘盈（加库存），撤回后成本无法精确还原，请另开一张反向调整单"><i class="fa-solid fa-undo"></i></span>
-        <?php else: ?>
-        <form method="post" style="display:inline" onsubmit="return confirm('撤回后库存将恢复，确定？')"><?= csrf_field() ?><input type="hidden" name="action" value="withdraw"><input type="hidden" name="id" value="<?=$item['id']?>"><button class="btn btn-sm btn-warning" title="撤回"><i class="fa-solid fa-undo"></i></button></form>
-        <?php endif; ?>
+        <form method="post" style="display:inline" onsubmit="return confirm('撤回后库存与成本将恢复，确定？')"><?= csrf_field() ?><input type="hidden" name="action" value="withdraw"><input type="hidden" name="id" value="<?=$item['id']?>"><button class="btn btn-sm btn-warning" title="撤回"><i class="fa-solid fa-undo"></i></button></form>
         <?php endif; ?>
         <a href="loss_view.php?id=<?=$item['id']?>" class="btn btn-sm btn-outline" title="查看"><i class="fa-solid fa-eye"></i></a>
     </td>

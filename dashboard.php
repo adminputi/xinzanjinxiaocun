@@ -34,6 +34,13 @@ $salesAll  = check_sales_all();
 $crmScope  = owner_scope_where($crmAll, 'c');    // CRM：customers 别名固定 c
 $salesScope = owner_scope_where($salesAll, 'c'); // 销售单据：需自己 LEFT JOIN customers c
 
+// 本月区间（左闭右开）：替换 MONTH()/YEAR() 让日期列索引可用。
+// 上界用本月1号加一个月推导，避免 1 月 31 日 strtotime('+1 month') 溢出到 3 月。
+$monthStart   = date('Y-m-01');
+$monthEnd     = date('Y-m-01', strtotime($monthStart . ' +1 month'));
+$monthStartDt = $monthStart . ' 00:00:00';
+$monthEndDt   = $monthEnd . ' 00:00:00';
+
 // 商品总数
 $stats['products'] = 0;
 if ($can['product']) {
@@ -57,17 +64,19 @@ if ($can['inventory']) {
 // 本月采购金额（采购没有归属概念，只看权限不看范围）
 $stats['purchase_month'] = 0;
 if ($can['purchase']) {
-    $stmt = $pdo->query("SELECT COALESCE(SUM(total_amount),0) FROM purchase_instocks WHERE status='confirmed' AND MONTH(instock_date)=MONTH(CURDATE()) AND YEAR(instock_date)=YEAR(CURDATE())");
+    $stmt = $pdo->prepare("SELECT COALESCE(SUM(total_amount),0) FROM purchase_instocks WHERE status='confirmed' AND instock_date>=? AND instock_date<?");
+    $stmt->execute([$monthStart, $monthEnd]);
     $stats['purchase_month'] = $stmt->fetchColumn();
 }
 
 // 本月销售金额（按客户归属隔离：没勾 sales_view_all 的人只统计自己客户的单）
+// 2026-11-28 方案C：抵账/非销售出库（biz_type='barter'）不计销售额
 $stats['sales_month'] = 0;
 if ($can['sales']) {
     $stmt = $pdo->prepare("SELECT COALESCE(SUM(o.total_amount),0) FROM sales_outstocks o
         LEFT JOIN customers c ON c.id=o.customer_id
-        WHERE o.status='confirmed' AND MONTH(o.outstock_date)=MONTH(CURDATE()) AND YEAR(o.outstock_date)=YEAR(CURDATE())" . $salesScope['where']);
-    $stmt->execute($salesScope['params']);
+        WHERE o.status='confirmed' AND o.biz_type='normal' AND o.outstock_date>=? AND o.outstock_date<?" . $salesScope['where']);
+    $stmt->execute(array_merge([$monthStart, $monthEnd], $salesScope['params']));
     $stats['sales_month'] = $stmt->fetchColumn();
 }
 
@@ -86,7 +95,11 @@ if ($can['finance']) {
 $stats['receivable'] = $arTotals['balance'];
 $stats['payable']    = $apTotals['balance'];
 
-// 待审批单据
+// 待确认单据（2026-11-11 改名）：全系统没有审批流，"draft" 只是「还没确认/没下单」的业务状态，
+// 原来叫「待审批单据」会让人以为存在审批环节。统计口径不变，只修正名称与文案。
+// 采购订单 / 采购入库单没有归属概念，只看权限不看范围（与「本月采购金额」同口径）；
+// 销售订单必须按客户归属隔离 —— 否则没勾 sales_view_all 的业务员会看到全公司的草稿单数，
+// 与同一页「本月销售金额」「今日销售」的隔离口径不一致
 $stats['pending_purchase'] = 0;
 $stats['pending_sales']    = 0;
 $stats['pending_purchase_instock'] = 0;
@@ -94,7 +107,9 @@ if ($can['purchase']) {
     $stats['pending_purchase'] = $pdo->query("SELECT COUNT(*) FROM purchase_orders WHERE status='draft'")->fetchColumn();
 }
 if ($can['sales_order']) {
-    $stats['pending_sales'] = $pdo->query("SELECT COUNT(*) FROM sales_orders WHERE status='draft'")->fetchColumn();
+    $stmt = $pdo->prepare("SELECT COUNT(*) FROM sales_orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.status='draft'" . $salesScope['where']);
+    $stmt->execute($salesScope['params']);
+    $stats['pending_sales'] = $stmt->fetchColumn();
 }
 if ($can['purchase_in']) {
     $stats['pending_purchase_instock'] = $pdo->query("SELECT COUNT(*) FROM purchase_instocks WHERE status='draft'")->fetchColumn();
@@ -106,7 +121,7 @@ $todaySales = ['amt'=>0, 'cnt'=>0];
 if ($can['sales']) {
     $stmt = $pdo->prepare("SELECT COALESCE(SUM(o.total_amount),0) as amt, COUNT(*) as cnt FROM sales_outstocks o
         LEFT JOIN customers c ON c.id=o.customer_id
-        WHERE o.status='confirmed' AND o.outstock_date=?" . $salesScope['where']);
+        WHERE o.status='confirmed' AND o.biz_type='normal' AND o.outstock_date=?" . $salesScope['where']);
     $stmt->execute(array_merge([$today], $salesScope['params']));
     $todaySales = $stmt->fetch();
 }
@@ -119,7 +134,30 @@ if ($can['purchase']) {
     $todayPurchase = $stmt->fetch();
 }
 
-// 应收账款到期提醒（30天内到期）
+// 今日新增应收（今日出库产生的未收金额）
+//   口径：今天确认出库的单 → 其订单尚未收清的余额，同一订单分批出库只算一次（子查询按订单去重），
+//   否则一张订单分三批出会被累加三遍。没有关联订单的手工出库单不进这里 ——
+//   全站应收本身就按 sales_orders 算（见 get_ar_totals），与销售那几个格子按出库单算是两套口径
+$todayNewAr = 0;
+if ($can['finance']) {
+    $stmt = $pdo->prepare("SELECT COALESCE(SUM(t.balance),0) FROM (
+            SELECT so.id, (so.total_amount - so.received_amount) as balance
+            FROM sales_outstocks o
+            JOIN sales_orders so ON so.id = o.order_id
+            LEFT JOIN customers c ON c.id = o.customer_id
+            WHERE o.status='confirmed' AND o.outstock_date=?
+              AND so.status NOT IN ('draft','cancelled')
+              AND so.total_amount > so.received_amount" . $salesScope['where'] . "
+            GROUP BY so.id
+        ) t");
+    $stmt->execute(array_merge([$today], $salesScope['params']));
+    $todayNewAr = $stmt->fetchColumn();
+}
+
+// 应收欠款排行（2026-10-16 由「应收款到期提醒」改名）
+//   注意：这里没有按交货日过滤，实际含义是「未收清订单」按交货日升序取前 10 笔，
+//   交货日为空的排最前。用户确认保留该行为（当欠款排行用），但标题不能再叫「到期提醒」——
+//   它展示的不是快到期的款，是所有还没收清的款
 //   财务：看全部（内置财务角色已回填 sales_view_all）
 //   非财务但有客户/销售权限（如销售）：只看自己客户的那几行，看不到别人的欠款
 $showArDue  = $can['finance'] || $can['sales'] || $can['crm'];
@@ -140,7 +178,7 @@ $salesTrend = [];
 if ($can['report_sales']) {
     $trendStmt = $pdo->prepare("SELECT DATE(o.outstock_date) as dt, COALESCE(SUM(o.total_amount),0) as amt FROM sales_outstocks o
         LEFT JOIN customers c ON c.id=o.customer_id
-        WHERE o.status='confirmed' AND o.outstock_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)" . $salesScope['where'] . "
+        WHERE o.status='confirmed' AND o.biz_type='normal' AND o.outstock_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)" . $salesScope['where'] . "
         GROUP BY DATE(o.outstock_date) ORDER BY dt");
     $trendStmt->execute($salesScope['params']);
     $salesTrend = $trendStmt->fetchAll();
@@ -153,7 +191,7 @@ if ($can['report_sales']) {
         JOIN sales_outstocks o ON oi.outstock_id=o.id
         JOIN products p ON oi.product_id=p.id
         LEFT JOIN customers c ON c.id=o.customer_id
-        WHERE o.status='confirmed' AND o.outstock_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)" . $salesScope['where'] . "
+        WHERE o.status='confirmed' AND o.biz_type='normal' AND o.outstock_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)" . $salesScope['where'] . "
         GROUP BY oi.product_id ORDER BY amt DESC LIMIT 10");
     $topStmt->execute($salesScope['params']);
     $topProducts = $topStmt->fetchAll();
@@ -202,18 +240,20 @@ if ($crmAll) {
 }
 
 // 本月新增客户
-$stNew = $pdo->prepare("SELECT COUNT(*) FROM customers c WHERE c.status=1 AND MONTH(c.created_at)=MONTH(CURDATE()) AND YEAR(c.created_at)=YEAR(CURDATE())" . $crmScope['where']);
-$stNew->execute($crmScope['params']);
+$stNew = $pdo->prepare("SELECT COUNT(*) FROM customers c WHERE c.status=1 AND c.created_at>=? AND c.created_at<?" . $crmScope['where']);
+$stNew->execute(array_merge([$monthStartDt, $monthEndDt], $crmScope['params']));
 $crmStats['new_month'] = $stNew->fetchColumn();
 
 // 本月跟进次数（跟进记录按客户的归属过滤）
-$stFm = $pdo->prepare("SELECT COUNT(*) FROM customer_followups f JOIN customers c ON c.id=f.customer_id WHERE MONTH(f.created_at)=MONTH(CURDATE()) AND YEAR(f.created_at)=YEAR(CURDATE())" . $crmScope['where']);
-$stFm->execute($crmScope['params']);
+$stFm = $pdo->prepare("SELECT COUNT(*) FROM customer_followups f JOIN customers c ON c.id=f.customer_id WHERE f.created_at>=? AND f.created_at<?" . $crmScope['where']);
+$stFm->execute(array_merge([$monthStartDt, $monthEndDt], $crmScope['params']));
 $crmStats['followups_month'] = $stFm->fetchColumn();
 
-// 今日跟进次数
-$stFt = $pdo->prepare("SELECT COUNT(*) FROM customer_followups f JOIN customers c ON c.id=f.customer_id WHERE DATE(f.created_at)=CURDATE()" . $crmScope['where']);
-$stFt->execute($crmScope['params']);
+// 今日跟进次数（DATE() 包裹同样会吃掉 created_at 索引，统一半开区间）
+$dayStart = $today . ' 00:00:00';
+$dayEnd   = date('Y-m-d', strtotime($today . ' +1 day')) . ' 00:00:00';
+$stFt = $pdo->prepare("SELECT COUNT(*) FROM customer_followups f JOIN customers c ON c.id=f.customer_id WHERE f.created_at>=? AND f.created_at<?" . $crmScope['where']);
+$stFt->execute(array_merge([$dayStart, $dayEnd], $crmScope['params']));
 $crmStats['followups_today'] = $stFt->fetchColumn();
 
 // 高意向客户数
@@ -231,9 +271,10 @@ $stInt = $pdo->prepare("SELECT COALESCE(c.intention,'未知') as intention, COUN
 $stInt->execute($crmScope['params']);
 $intentionData = $stInt->fetchAll();
 
-// 业务经理客户排名（同事之间的对比，只给有 crm_report 的管理层看；排名本身是全公司口径）
+// 业务经理客户排名（同事之间的对比）：crmeport 权限 + crm_view_all 双门槛（2026-11-25 收紧）——
+// 排名会显示所有经理的名字和客户数，未勾 crm_view_all 的只看自己范围的人不应看到同事的数字
 $ownerRankTotal = 0;
-if ($can['crm_report']) {
+if ($can['crm_report'] && $crmAll) {
     $ownerRank = $pdo->query("SELECT u.real_name, COUNT(*) as cnt FROM customers c JOIN users u ON c.owner_id=u.id WHERE c.status=1 AND c.in_pool=0 GROUP BY c.owner_id ORDER BY cnt DESC LIMIT 10")->fetchAll();
     // 占比分母 = 全公司归属客户总数。注意不能用 $crmStats['owned']：
     // 非管理员登录时那只是「他自己的客户数」，171/19 会算出 900% 这种占比
@@ -243,8 +284,7 @@ if ($can['crm_report']) {
 // 待跟进列表：今日计划 + 逾期未跟进（与跟进记录页「待跟进」Tab 同口径，用公共 SQL 片段）
 // 排序 next_follow_at ASC → 逾期最久的排最前
 $stToday = $pdo->prepare("SELECT c.name as customer_name, c.id as customer_id, u.real_name as owner_name, f.content, f.follow_type, f.next_follow_at,
-    (SELECT MIN(f2.created_at) FROM customer_followups f2
-      WHERE f2.customer_id = f.customer_id AND f2.created_at > f.next_follow_at) AS done_after_at
+    " . sql_follow_done_after() . " AS done_after_at
     FROM customer_followups f 
     JOIN customers c ON f.customer_id=c.id 
     JOIN users u ON f.user_id=u.id
@@ -310,7 +350,7 @@ $followTrend = $stFt2->fetchAll();
         <div class="stat-content">
             <div class="stat-label">本月采购</div>
             <div class="stat-value">¥<?= format_money($stats['purchase_month']) ?></div>
-            <div class="stat-sub">待审核 <?= $stats['pending_purchase'] ?> 单</div>
+            <div class="stat-sub">待确认 <?= $stats['pending_purchase'] ?> 单</div>
         </div>
     </div>
     <?php endif; ?>
@@ -321,7 +361,7 @@ $followTrend = $stFt2->fetchAll();
             <div class="stat-label"><?= $salesAll ? '本月销售' : '本月销售（我的客户）' ?></div>
             <div class="stat-value">¥<?= format_money($stats['sales_month']) ?></div>
             <?php if ($can['sales_order']): ?>
-            <div class="stat-sub">待审核 <?= $stats['pending_sales'] ?> 单</div>
+            <div class="stat-sub">待确认 <?= $stats['pending_sales'] ?> 单</div>
             <?php endif; ?>
         </div>
     </div>
@@ -346,11 +386,11 @@ $followTrend = $stFt2->fetchAll();
 
 <!-- 待办提醒工作台 -->
 <div class="dashboard-grid-3">
-    <!-- 待审批单据 -->
+    <!-- 待确认单据：草稿状态的单据（未确认/未下单），不是审批 -->
     <?php if ($can['purchase'] || $can['sales_order'] || $can['purchase_in']): ?>
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title"><i class="fa-solid fa-clipboard-check" style="color:var(--warning)"></i> 待审批单据</h3>
+            <h3 class="card-title"><i class="fa-solid fa-clipboard-check" style="color:var(--warning)"></i> 待确认单据</h3>
         </div>
         <div class="card-body" style="padding:10px 16px;">
             <?php $pendingCount = $stats['pending_purchase'] + $stats['pending_sales'] + $stats['pending_purchase_instock']; ?>
@@ -358,13 +398,13 @@ $followTrend = $stFt2->fetchAll();
             <div style="display:flex;flex-direction:column;gap:8px;">
                 <?php if ($can['purchase'] && $stats['pending_purchase'] > 0): ?>
                 <a href="modules/purchase/order.php" style="display:flex;justify-content:space-between;padding:8px 12px;background:var(--warning-light,#fffbeb);border-radius:6px;border:1px solid #fde68a;">
-                    <span><i class="fa-solid fa-cart-shopping" style="color:var(--warning)"></i> 采购订单待审核</span>
+                    <span><i class="fa-solid fa-cart-shopping" style="color:var(--warning)"></i> 采购订单待确认</span>
                     <span class="badge badge-warning"><?= $stats['pending_purchase'] ?> 单</span>
                 </a>
                 <?php endif; ?>
                 <?php if ($can['sales_order'] && $stats['pending_sales'] > 0): ?>
                 <a href="modules/sales/order.php" style="display:flex;justify-content:space-between;padding:8px 12px;background:var(--primary-light,#eef0ff);border-radius:6px;border:1px solid #c7d2fe;">
-                    <span><i class="fa-solid fa-bag-shopping" style="color:var(--primary)"></i> 销售订单待审核</span>
+                    <span><i class="fa-solid fa-bag-shopping" style="color:var(--primary)"></i> 销售订单待确认</span>
                     <span class="badge badge-primary"><?= $stats['pending_sales'] ?> 单</span>
                 </a>
                 <?php endif; ?>
@@ -376,7 +416,7 @@ $followTrend = $stFt2->fetchAll();
                 <?php endif; ?>
             </div>
             <?php else: ?>
-            <div style="text-align:center;padding:12px;color:var(--gray-400);"><i class="fa-solid fa-check-circle" style="color:var(--success);font-size:20px;"></i><p style="margin:4px 0 0;font-size:13px;">暂无待审批单据</p></div>
+            <div style="text-align:center;padding:12px;color:var(--gray-400);"><i class="fa-solid fa-check-circle" style="color:var(--success);font-size:20px;"></i><p style="margin:4px 0 0;font-size:13px;">暂无待确认单据</p></div>
             <?php endif; ?>
         </div>
     </div>
@@ -404,8 +444,8 @@ $followTrend = $stFt2->fetchAll();
                 <?php endif; ?>
                 <?php if ($can['finance']): ?>
                 <div style="text-align:center;padding:10px;background:#fffbeb;border-radius:8px;">
-                    <div style="font-size:20px;font-weight:700;color:var(--warning);">¥<?= format_money($stats['receivable']) ?></div>
-                    <div style="font-size:11px;color:var(--gray-500);">当前应收款</div>
+                    <div style="font-size:20px;font-weight:700;color:var(--warning);">¥<?= format_money($todayNewAr) ?></div>
+                    <div style="font-size:11px;color:var(--gray-500);">今日新增应收</div>
                 </div>
                 <div style="text-align:center;padding:10px;background:#fef2f2;border-radius:8px;">
                     <div style="font-size:20px;font-weight:700;color:var(--danger);">¥<?= format_money($stats['payable']) ?></div>
@@ -417,11 +457,11 @@ $followTrend = $stFt2->fetchAll();
     </div>
     <?php endif; ?>
 
-    <!-- 应收账款到期提醒：财务看全部；销售等角色只列自己客户的行 -->
+    <!-- 应收欠款排行（原「应收款到期提醒」）：财务看全部；销售等角色只列自己客户的行 -->
     <?php if ($showArDue): ?>
     <div class="card">
         <div class="card-header">
-            <h3 class="card-title"><i class="fa-solid fa-clock" style="color:var(--danger)"></i> 应收款到期提醒<?= $arDueScope['where'] ? '（我的客户）' : '' ?></h3>
+            <h3 class="card-title"><i class="fa-solid fa-clock" style="color:var(--danger)"></i> 应收欠款排行<?= $arDueScope['where'] ? '（我的客户）' : '' ?></h3>
             <?php if ($can['aging']): ?><a href="modules/finance/aging.php" class="btn btn-sm btn-outline">全部</a><?php endif; ?>
         </div>
         <div class="card-body" style="padding:0;">
@@ -441,7 +481,7 @@ $followTrend = $stFt2->fetchAll();
                 </tbody>
             </table>
             <?php else: ?>
-            <div class="empty-state"><i class="fa-solid fa-check-circle" style="color:var(--success)"></i><p style="font-size:13px;">无到期应收款</p></div>
+            <div class="empty-state"><i class="fa-solid fa-check-circle" style="color:var(--success)"></i><p style="font-size:13px;">无未收清款项</p></div>
             <?php endif; ?>
         </div>
     </div>
@@ -538,7 +578,7 @@ $followTrend = $stFt2->fetchAll();
         <i class="fa-solid fa-user-group" style="font-size:18px;color:var(--primary);"></i>
         <h2 style="font-size:16px;font-weight:700;margin:0;">CRM 客户看板<?= $crmAll ? '' : '（我的客户）' ?></h2>
         <span style="height:1px;flex:1;background:var(--gray-200);"></span>
-        <?php if ($can['crm_report']): ?><a href="modules/crm/report.php" class="btn btn-sm btn-outline">完整报表 →</a><?php endif; ?>
+        <?php if ($can['crm_report']): ?><a href="modules/crm/report.php" class="btn btn-sm btn-outline">完整报表 →</a><?php endif; ?><?php // 完整报表页自身有范围过滤（crm/report.php），链接保留 ?>
     </div>
 
     <!-- CRM 统计卡片 -->
@@ -626,8 +666,8 @@ $followTrend = $stFt2->fetchAll();
 </div>
 
 <!-- CRM 数据表格 -->
-<div class="dashboard-grid-2"<?= $can['crm_report'] ? '' : ' style="grid-template-columns:1fr;"' ?>>
-    <?php if ($can['crm_report']): ?>
+<div class="dashboard-grid-2"<?= ($can['crm_report'] && $crmAll) ? '' : ' style="grid-template-columns:1fr;"' ?>>
+    <?php if ($can['crm_report'] && $crmAll): ?>
     <div class="card">
         <div class="card-header">
             <h3 class="card-title"><i class="fa-solid fa-medal" style="color:var(--warning)"></i> 业务经理客户排名 TOP10</h3>

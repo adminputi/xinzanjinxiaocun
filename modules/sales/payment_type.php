@@ -134,7 +134,7 @@ require_once __DIR__ . '/../../includes/header.php';
                 <label style="margin-right:14px;"><input type="checkbox" name="need_deposit" value="1" <?= !empty($edit['need_deposit']) ? 'checked' : '' ?>> 定金金额</label>
                 <label><input type="checkbox" name="need_days" value="1" <?= !empty($edit['need_days']) ? 'checked' : '' ?>> 备货周期</label>
             </div>
-            <small style="color:var(--gray-500);">勾选后，合同表单会显示对应输入框</small>
+            <small style="color:var(--gray-500);">「定金金额」勾选后，合同表单才显示定金金额输入框；「备货周期」仅作标记（付款条款模板中会用到 <code>{prep_days}</code>）——备货周期输入框已常驻合同表单的「交货与验收」，不受此处影响</small>
         </div>
     </div>
     <div class="form-group">

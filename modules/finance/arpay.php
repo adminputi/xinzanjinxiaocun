@@ -4,9 +4,12 @@ require_permission('finance_arpay');
 $pdo = getDB();
 
 // 应收/应付一律走统一口径函数，保证与首页看板、账龄分析、客户对账算出同一个数
-$arRows  = get_ar_by_customer(0);
+// 数据范围（2026-11-25 统一）：应收按客户归属收紧——未勾 sales_view_all 只看自己客户的应收；
+// 应付是供应商侧（供应商无归属人概念），保持全量
+$seeAllAr = check_sales_all();
+$arRows  = get_ar_by_customer(0, ['owner_user_id' => $seeAllAr ? 0 : get_user_id()]);
 $apRows  = get_ap_by_supplier(0);
-$arTotal = get_ar_totals();
+$arTotal = get_ar_totals(['owner_user_id' => $seeAllAr ? 0 : get_user_id()]);
 $apTotal = get_ap_totals();
 
 // 保持原展示范围：有订单或有期初应收的客户才列入

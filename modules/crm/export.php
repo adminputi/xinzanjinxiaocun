@@ -40,10 +40,10 @@ if (function_exists('license_has_feature')) {
 $isAdmin = (get_user_role() === 'admin');
 $userId = get_user_id();
 
-// 权限检查：非管理员只能导出自己的客户
+// 权限检查：非管理员（且未勾 crm_view_all）只能导出自己的客户
 $search = $_GET['search'] ?? '';
 $sourceId = intval($_GET['source_id'] ?? 0);
-$ownerId = $isAdmin ? intval($_GET['owner_id'] ?? 0) : $userId;
+$ownerId = check_crm_all() ? intval($_GET['owner_id'] ?? 0) : $userId;
 $intention = $_GET['intention'] ?? '';
 $flag = $_GET['flag'] ?? '';
 
@@ -75,6 +75,11 @@ elseif ($sort === 'last_follow') { $baseOrder = 'c.last_followed_at DESC'; }
 $orderBy = customer_flag_order($baseOrder);
 $showPool = intval($_GET['pool'] ?? 0);
 if (!$showPool) { $where .= " AND c.in_pool=0"; }
+
+// 导出上限保护：先按最终条件计数，超限直接拒绝，绝不静默截断
+$countStmt = $pdo->prepare("SELECT COUNT(*) FROM customers c $flagJoin $where");
+$countStmt->execute($params);
+assert_export_limit($countStmt->fetchColumn(), '客户');
 
 $sql = "SELECT c.code, c.name, c.type, c.contact, c.phone, c.email, c.wechat, c.company, c.address,
     s.name as source_name, u.real_name as owner_name, c.intention, c.intended_product, c.remark,

@@ -3,13 +3,62 @@
  * 数据库备份与恢复
  */
 
-// ===== 下载和删除操作必须在HTML输出之前处理 =====
+// ===== 下载、删除、恢复等写操作必须在HTML输出之前完成权限校验 =====
 require_once __DIR__ . '/../../includes/auth.php';
+require_once __DIR__ . '/../../includes/migration.php';
 if (!isset($_SESSION['user_id'])) { header('Location: ../../index.php'); exit; }
+require_permission('system');
 
 $pdo = getDB();
 $backupDir = __DIR__ . '/../../backups/';
 if (!is_dir($backupDir)) mkdir($backupDir, 0755, true);
+
+/**
+ * 统一的数据库备份文件生成：手动备份和恢复前自动备份共用同一份口径。
+ * 返回生成的文件名，失败直接抛异常，避免恢复前没有安全副本。
+ */
+function create_database_backup_file($pdo, $dbName, $dir, $prefix = 'backup_') {
+    $filename = $prefix . date('Ymd_His') . '_' . substr(md5(uniqid('', true)), 0, 6) . '.sql';
+    $filePath = rtrim($dir, '/\\') . '/' . $filename;
+
+    $out = "-- 进销存系统数据库备份\n";
+    $out .= "-- 备份时间: " . date('Y-m-d H:i:s') . "\n";
+    $out .= "-- 数据库: {$dbName}\n\n";
+    $out .= "SET FOREIGN_KEY_CHECKS = 0;\n\n";
+
+    $tables = $pdo->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
+    foreach ($tables as $table) {
+        $create = $pdo->query("SHOW CREATE TABLE `$table`")->fetch(PDO::FETCH_NUM);
+        $out .= "-- 表结构: {$table}\n";
+        $out .= "DROP TABLE IF EXISTS `{$table}`;\n";
+        $out .= $create[1] . ";\n\n";
+
+        $count = $pdo->query("SELECT COUNT(*) FROM `$table`")->fetchColumn();
+        if ($count > 0) {
+            $out .= "-- 数据: {$table} ({$count} 条)\n";
+            $offset = 0;
+            $batchSize = 500;
+            while ($offset < $count) {
+                $rows = $pdo->query("SELECT * FROM `$table` LIMIT $offset, $batchSize")->fetchAll(PDO::FETCH_ASSOC);
+                if ($rows) {
+                    foreach ($rows as $row) {
+                        $vals = array_map(function ($v) use ($pdo) { return $v === null ? 'NULL' : $pdo->quote($v); }, array_values($row));
+                        $cols = '`' . implode('`,`', array_keys($row)) . '`';
+                        $out .= "INSERT INTO `{$table}` ({$cols}) VALUES (" . implode(',', $vals) . ");\n";
+                    }
+                }
+                $offset += $batchSize;
+            }
+            $out .= "\n";
+        }
+    }
+    $out .= "SET FOREIGN_KEY_CHECKS = 1;\n";
+
+    if (file_put_contents($filePath, $out) === false) {
+        throw new Exception('备份文件写入失败，请检查 backups 目录权限');
+    }
+    return $filename;
+}
 
 // 下载备份 —— 必须在输出HTML前（改为POST + CSRF验证）
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'download') {
@@ -46,9 +95,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
 
 // ===== 页面渲染（从此处开始输出HTML） =====
 require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/functions.php';
-require_once __DIR__ . '/../../includes/migration.php';
-require_permission('system');
 
 $dbName = DB_NAME;
 $success = '';
@@ -74,50 +120,9 @@ if (is_dir($backupDir)) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'backup') {
     csrf_verify();
     try {
-        $filename = 'backup_' . date('Ymd_His') . '.sql';
-        $filePath = $backupDir . $filename;
-
-        $out = "-- 进销存系统数据库备份\n";
-        $out .= "-- 备份时间: " . date('Y-m-d H:i:s') . "\n";
-        $out .= "-- 数据库: {$dbName}\n\n";
-        $out .= "SET FOREIGN_KEY_CHECKS = 0;\n\n";
-
-        // 获取所有表
-        $tables = $pdo->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
-
-        foreach ($tables as $table) {
-            // 表结构
-            $create = $pdo->query("SHOW CREATE TABLE `$table`")->fetch(PDO::FETCH_NUM);
-            $out .= "-- 表结构: {$table}\n";
-            $out .= "DROP TABLE IF EXISTS `{$table}`;\n";
-            $out .= $create[1] . ";\n\n";
-
-            // 表数据 - 分批导出
-            $count = $pdo->query("SELECT COUNT(*) FROM `$table`")->fetchColumn();
-            if ($count > 0) {
-                $out .= "-- 数据: {$table} ({$count} 条)\n";
-                $offset = 0;
-                $batchSize = 500;
-                while ($offset < $count) {
-                    $rows = $pdo->query("SELECT * FROM `$table` LIMIT $offset, $batchSize")->fetchAll(PDO::FETCH_ASSOC);
-                    if ($rows) {
-                        foreach ($rows as $row) {
-                            $vals = array_map(function ($v) use ($pdo) { return $v === null ? 'NULL' : $pdo->quote($v); }, array_values($row));
-                            $cols = '`' . implode('`,`', array_keys($row)) . '`';
-                            $out .= "INSERT INTO `{$table}` ({$cols}) VALUES (" . implode(',', $vals) . ");\n";
-                        }
-                    }
-                    $offset += $batchSize;
-                }
-                $out .= "\n";
-            }
-        }
-
-        $out .= "SET FOREIGN_KEY_CHECKS = 1;\n";
-
-        file_put_contents($filePath, $out);
-        add_log(get_user_id(), 'backup', 'system', "数据库手动备份: $filename (" . round(filesize($filePath) / 1024, 1) . " KB)");
-        $success = "备份成功！文件：{$filename}（" . round(filesize($filePath) / 1024, 1) . " KB）";
+        $filename = create_database_backup_file($pdo, $dbName, $backupDir);
+        add_log(get_user_id(), 'backup', 'system', "数据库手动备份: $filename (" . round(filesize($backupDir . $filename) / 1024, 1) . " KB)");
+        $success = "备份成功！文件：{$filename}（" . round(filesize($backupDir . $filename) / 1024, 1) . " KB）";
     } catch (Exception $e) {
         error_log('Backup error: '.$e->getMessage());
         $error = '备份失败，请稍后重试';
@@ -127,41 +132,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'backu
 // 恢复
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'restore') {
     csrf_verify();
-    $restoreFile = $_POST['restore_file'] ?? '';
-    $restoreFile = basename($restoreFile);
-    if (empty($restoreFile) || !preg_match('/^backup_.*\.sql$/', $restoreFile) || !file_exists($backupDir . $restoreFile)) {
-        $error = '备份文件不存在';
+    if (empty($_POST['restore_confirm'])) {
+        $error = '请先勾选恢复确认（恢复操作不提供事务回滚）';
     } else {
-        @set_time_limit(0);
-        @ini_set('memory_limit', '512M');
-        $conflict = in_array(($_POST['conflict'] ?? 'skip'), ['skip', 'overwrite', 'clean', 'strict'], true)
-            ? $_POST['conflict'] : 'skip';
-        try {
-            $sql = file_get_contents($backupDir . $restoreFile);
-            if ($sql === false || trim($sql) === '') throw new Exception('备份文件为空');
+        $restoreFile = $_POST['restore_file'] ?? '';
+        $restoreFile = basename($restoreFile);
+        if (empty($restoreFile) || !preg_match('/^backup_.*\.sql$/', $restoreFile) || !file_exists($backupDir . $restoreFile)) {
+            $error = '备份文件不存在';
+        } else {
+            @set_time_limit(0);
+            @ini_set('memory_limit', '512M');
+            $conflict = in_array(($_POST['conflict'] ?? 'skip'), ['skip', 'overwrite', 'clean', 'strict'], true)
+                ? $_POST['conflict'] : 'skip';
+            if ($conflict === 'clean' && empty($_POST['clean_confirm'])) {
+                $error = '清库恢复必须勾选额外的清空确认';
+            } else {
+                $safetyBackup = '';
+                try {
+                    // DDL 会隐式提交，事务无法回滚；恢复前先自动留一份当前库快照。
+                    $safetyBackup = create_database_backup_file($pdo, $dbName, $backupDir, 'backup_pre_restore_');
+                    add_log(get_user_id(), 'backup', 'system', "恢复前自动备份: $safetyBackup");
 
-            $dropped = 0;
-            if ($conflict === 'clean') { $dropped = drop_all_tables($pdo); }
+                    $sql = file_get_contents($backupDir . $restoreFile);
+                    if ($sql === false || trim($sql) === '') throw new Exception('备份文件为空');
 
-            $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-            $hasTx = $pdo->beginTransaction();
+                    $dropped = 0;
+                    if ($conflict === 'clean') { $dropped = drop_all_tables($pdo); }
 
-            $stat = apply_sql_dump($pdo, $sql, $conflict);
+                    $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+                    $stat = apply_sql_dump($pdo, $sql, $conflict);
+                    $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
 
-            // DDL 会隐式提交，此时事务可能已结束，直接 commit 会抛 "There is no active transaction"
-            if ($hasTx && $pdo->inTransaction()) { $pdo->commit(); }
-            $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-            add_log(get_user_id(), 'restore', 'system', "数据库恢复: $restoreFile");
-            $success = "数据库恢复成功！（文件：{$restoreFile}，执行 {$stat['executed']} 条" .
-                       ($stat['skipped'] ? "，跳过 {$stat['skipped']} 条" : '') .
-                       ($dropped ? "，清库 {$dropped} 张表" : '') . '）';
-            // 老库导入后补齐新版表结构
-            try { run_migrations(); } catch (Exception $me) { error_log('Migration after restore: '.$me->getMessage()); }
-        } catch (Exception $e) {
-            try { if ($pdo->inTransaction()) { $pdo->rollBack(); } } catch (Exception $re) {}
-            try { $pdo->exec('SET FOREIGN_KEY_CHECKS = 1'); } catch (Exception $e2) {}
-            error_log('Restore error: '.$e->getMessage());
-            $error = '恢复失败：' . $e->getMessage();
+                    add_log(get_user_id(), 'restore', 'system', "数据库恢复: $restoreFile");
+                    $success = "数据库恢复成功！（文件：{$restoreFile}，执行 {$stat['executed']} 条" .
+                               ($stat['skipped'] ? "，跳过 {$stat['skipped']} 条" : '') .
+                               ($dropped ? "，清库 {$dropped} 张表" : '') .
+                               "；恢复前已自动备份 {$safetyBackup}，本操作不支持事务回滚）";
+                    // 老库导入后补齐新版表结构
+                    try { run_migrations(); } catch (Exception $me) { error_log('Migration after restore: '.$me->getMessage()); }
+                } catch (Exception $e) {
+                    try { $pdo->exec('SET FOREIGN_KEY_CHECKS = 1'); } catch (Exception $e2) {}
+                    error_log('Restore error: '.$e->getMessage());
+                    $error = '恢复失败，详细原因已写入系统日志。' . ($safetyBackup ? "恢复前自动备份：{$safetyBackup}" : '恢复前自动备份也未完成，请勿继续操作并联系管理员。');
+                }
+            }
         }
     }
 }
@@ -169,68 +183,72 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'resto
 // 上传文件恢复
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'upload_restore' && isset($_FILES['sql_file'])) {
     csrf_verify();
-    try {
-        // 大文件导入可能耗时较长
-        @set_time_limit(0);
-        @ini_set('memory_limit', '512M');
-        if ($_FILES['sql_file']['error'] !== UPLOAD_ERR_OK) {
-            $upErrMap = [
-                UPLOAD_ERR_INI_SIZE   => '文件超过服务器 upload_max_filesize 限制',
-                UPLOAD_ERR_FORM_SIZE  => '文件超过表单限制',
-                UPLOAD_ERR_PARTIAL    => '文件仅部分上传',
-                UPLOAD_ERR_NO_FILE    => '没有选择文件',
-                UPLOAD_ERR_NO_TMP_DIR => '服务器缺少临时目录',
-                UPLOAD_ERR_CANT_WRITE => '服务器无法写入临时文件',
-                UPLOAD_ERR_EXTENSION  => '上传被服务器扩展阻止',
-            ];
-            $code = $_FILES['sql_file']['error'];
-            throw new Exception($upErrMap[$code] ?? ('文件上传失败（错误码 ' . $code . '）'));
-        }
-        $tmpName = $_FILES['sql_file']['tmp_name'];
-        $origName = $_FILES['sql_file']['name'];
-        // 验证上传文件扩展名
-        $upExt = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
-        if ($upExt !== 'sql') throw new Exception('仅支持 .sql 文件');
-        // 验证上传文件 MIME（兼容未安装 fileinfo 扩展的环境）
-        // MySQL 导出的 .sql 可能被识别为 text/x-c、text/x-c++、text/x-asm 等，统一放行 text/*
-        $upMime = detect_mime_type($tmpName);
-        if (strpos($upMime, 'text/') !== 0
-            && !in_array($upMime, ['application/octet-stream', 'application/sql', 'inode/x-empty'])) {
-            throw new Exception('文件类型不合法（检测到：' . $upMime . '）');
-        }
-        $destName = 'uploaded_' . date('Ymd_His') . '_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', $origName);
-        if (!move_uploaded_file($tmpName, $backupDir . $destName)) {
-            throw new Exception('文件保存失败，请检查 backups 目录权限');
-        }
-
-        $sql = file_get_contents($backupDir . $destName);
-        if ($sql === false || trim($sql) === '') throw new Exception('文件为空或无法读取');
-
+    if (empty($_POST['restore_confirm'])) {
+        $error = '请先勾选恢复确认（恢复操作不提供事务回滚）';
+    } else {
         $conflict = in_array(($_POST['conflict'] ?? 'skip'), ['skip', 'overwrite', 'clean', 'strict'], true)
             ? $_POST['conflict'] : 'skip';
+        if ($conflict === 'clean' && empty($_POST['clean_confirm'])) {
+            $error = '清库恢复必须勾选额外的清空确认';
+        } else {
+            $safetyBackup = '';
+            try {
+                // 与文件恢复一致：DDL 无法回滚，先自动留一份当前库快照。
+                $safetyBackup = create_database_backup_file($pdo, $dbName, $backupDir, 'backup_pre_restore_');
+                add_log(get_user_id(), 'backup', 'system', "上传恢复前自动备份: $safetyBackup");
 
-        $dropped = 0;
-        if ($conflict === 'clean') { $dropped = drop_all_tables($pdo); }
+                // 大文件导入可能耗时较长
+                @set_time_limit(0);
+                @ini_set('memory_limit', '512M');
+                if ($_FILES['sql_file']['error'] !== UPLOAD_ERR_OK) {
+                    $upErrMap = [
+                        UPLOAD_ERR_INI_SIZE   => '文件超过服务器 upload_max_filesize 限制',
+                        UPLOAD_ERR_FORM_SIZE  => '文件超过表单限制',
+                        UPLOAD_ERR_PARTIAL    => '文件仅部分上传',
+                        UPLOAD_ERR_NO_FILE    => '没有选择文件',
+                        UPLOAD_ERR_NO_TMP_DIR => '服务器缺少临时目录',
+                        UPLOAD_ERR_CANT_WRITE => '服务器无法写入临时文件',
+                        UPLOAD_ERR_EXTENSION  => '上传被服务器扩展阻止',
+                    ];
+                    $code = $_FILES['sql_file']['error'];
+                    throw new Exception($upErrMap[$code] ?? ('文件上传失败（错误码 ' . $code . '）'));
+                }
+                $tmpName = $_FILES['sql_file']['tmp_name'];
+                $origName = $_FILES['sql_file']['name'];
+                $upExt = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+                if ($upExt !== 'sql') throw new Exception('仅支持 .sql 文件');
+                $upMime = detect_mime_type($tmpName);
+                if (strpos($upMime, 'text/') !== 0
+                    && !in_array($upMime, ['application/octet-stream', 'application/sql', 'inode/x-empty'])) {
+                    throw new Exception('文件类型不合法（检测到：' . $upMime . '）');
+                }
+                $destName = 'uploaded_' . date('Ymd_His') . '_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', $origName);
+                if (!move_uploaded_file($tmpName, $backupDir . $destName)) {
+                    throw new Exception('文件保存失败，请检查 backups 目录权限');
+                }
 
-        $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-        $hasTx = $pdo->beginTransaction();
+                $sql = file_get_contents($backupDir . $destName);
+                if ($sql === false || trim($sql) === '') throw new Exception('文件为空或无法读取');
 
-        $stat = apply_sql_dump($pdo, $sql, $conflict);
+                $dropped = 0;
+                if ($conflict === 'clean') { $dropped = drop_all_tables($pdo); }
 
-        // DDL 会隐式提交，事务可能已结束，直接 commit 会抛 "There is no active transaction"
-        if ($hasTx && $pdo->inTransaction()) { $pdo->commit(); }
-        $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-        add_log(get_user_id(), 'restore', 'system', "数据库恢复(上传): $origName");
-        $success = "数据库恢复成功！（文件：{$origName}，执行 {$stat['executed']} 条" .
-                   ($stat['skipped'] ? "，跳过 {$stat['skipped']} 条" : '') .
-                   ($dropped ? "，清库 {$dropped} 张表" : '') . '）';
-        // 老库导入后补齐新版表结构
-        try { run_migrations(); } catch (Exception $me) { error_log('Migration after restore: '.$me->getMessage()); }
-    } catch (Exception $e) {
-        try { if ($pdo->inTransaction()) { $pdo->rollBack(); } } catch (Exception $re) {}
-        try { $pdo->exec('SET FOREIGN_KEY_CHECKS = 1'); } catch (Exception $e2) {}
-        error_log('Upload restore error: '.$e->getMessage());
-        $error = '恢复失败：' . $e->getMessage();
+                $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+                $stat = apply_sql_dump($pdo, $sql, $conflict);
+                $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+
+                add_log(get_user_id(), 'restore', 'system', "数据库恢复(上传): $origName");
+                $success = "数据库恢复成功！（文件：{$origName}，执行 {$stat['executed']} 条" .
+                           ($stat['skipped'] ? "，跳过 {$stat['skipped']} 条" : '') .
+                           ($dropped ? "，清库 {$dropped} 张表" : '') .
+                           "；恢复前已自动备份 {$safetyBackup}，本操作不支持事务回滚）";
+                try { run_migrations(); } catch (Exception $me) { error_log('Migration after restore: '.$me->getMessage()); }
+            } catch (Exception $e) {
+                try { $pdo->exec('SET FOREIGN_KEY_CHECKS = 1'); } catch (Exception $e2) {}
+                error_log('Upload restore error: '.$e->getMessage());
+                $error = '恢复失败，详细原因已写入系统日志。' . ($safetyBackup ? "恢复前自动备份：{$safetyBackup}" : '恢复前自动备份也未完成，请勿继续操作并联系管理员。');
+            }
+        }
     }
 }
 
@@ -307,6 +325,10 @@ foreach ($tables as $t) {
                             <option value="strict">严格模式（遇冲突立即报错停止）</option>
                         </select>
                     </div>
+                    <div class="form-group" style="font-size:13px;margin-bottom:12px;">
+                        <label style="display:block;"><input type="checkbox" name="restore_confirm" value="1" required> 我已确认需要恢复，系统会在恢复前自动备份当前数据库</label>
+                        <label style="display:block;margin-top:6px;color:var(--danger);"><input type="checkbox" name="clean_confirm" value="1"> 我明确确认：选择「先清空当前数据库」时会清空现有数据</label>
+                    </div>
                     <button type="submit" class="btn btn-danger"><i class="fa-solid fa-rotate-left"></i> 上传并恢复</button>
                 </form>
             </div>
@@ -341,6 +363,7 @@ foreach ($tables as $t) {
                                             <input type="hidden" name="action" value="restore">
                                             <input type="hidden" name="restore_file" value="<?=htmlspecialchars($b['name'])?>">
                                             <input type="hidden" name="conflict" value="skip">
+                                            <label style="font-size:12px;white-space:nowrap;margin-right:6px;"><input type="checkbox" name="restore_confirm" value="1" required> 确认恢复</label>
                                             <button class="btn btn-sm btn-outline" title="恢复" style="color:var(--warning)"><i class="fa-solid fa-rotate-left"></i></button>
                                         </form>
                                         <form method="post" style="display:inline" onsubmit="return confirm('确定删除此备份文件？')">

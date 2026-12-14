@@ -6,14 +6,17 @@ $pdo = getDB();
 run_migrations();
 $page = max(1, intval($_GET['page'] ?? 1));
 
-$perPage = ITEMS_PER_PAGE; $offset = ($page-1)*$perPage;
+$perPage = ITEMS_PER_PAGE;
 $total = $pdo->query("SELECT COUNT(*) FROM check_orders")->fetchColumn();
 $pages = ceil($total/$perPage);
+// 页码越界（如手工输入 ?page=999999）夹回最后一页，避免空页和无意义的超大 OFFSET
+$page = min($page, max(1, $pages));
+$offset = ($page-1)*$perPage;
 $list = $pdo->query("SELECT c.*, w.name as warehouse_name FROM check_orders c LEFT JOIN warehouses w ON c.warehouse_id=w.id ORDER BY c.id DESC LIMIT $offset,$perPage")->fetchAll();
 
 $warehouses = get_options('warehouses','id','name','status=1');
 $categories = get_options('product_categories','id','name','status=1');
-$allProducts = $pdo->query("SELECT id, sku, name FROM products WHERE status=1 ORDER BY name")->fetchAll();
+$allProducts = $pdo->query("SELECT id, sku, name FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'create') {
     csrf_verify();
@@ -58,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'create'
         $checkId = $pdo->lastInsertId();
 
         $st = $pdo->prepare("SELECT p.id as product_id, COALESCE(i.quantity, 0) as quantity
-            FROM products p LEFT JOIN inventory i ON i.product_id=p.id AND i.warehouse_id=? WHERE $where");
+            FROM products p LEFT JOIN inventory i ON i.product_id=p.id AND i.warehouse_id=? WHERE $where ORDER BY p.sort_order, p.id");
         $st->execute(array_merge([$warehouseId], $wp));
         $stockItems = $st->fetchAll();
         if (empty($stockItems)) throw new Exception('该范围内没有可盘点的商品，请换一个范围');

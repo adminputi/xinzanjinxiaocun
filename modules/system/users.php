@@ -2,30 +2,59 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('system_users');
 $pdo = getDB();
+$isSuperAdmin = (get_user_role() === 'admin');
 $page = max(1, intval($_GET['page'] ?? 1));
 
 $perPage = ITEMS_PER_PAGE; $offset = ($page-1)*$perPage;
 $total = $pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
 $pages = ceil($total/$perPage);
-$list = $pdo->query("SELECT u.*, r.name as role_name FROM users u LEFT JOIN roles r ON u.role_id=r.id ORDER BY u.id LIMIT $offset,$perPage")->fetchAll();
-$roles = get_options('roles','id','name');
-// 加载角色描述
-$roleDescs = [];
-$rStmt = $pdo->query("SELECT id, description FROM roles");
-while ($r = $rStmt->fetch()) { $roleDescs[$r['id']] = $r['description']; }
+$list = $pdo->query("SELECT u.*, r.name as role_name, (r.name='admin') AS is_admin FROM users u LEFT JOIN roles r ON u.role_id=r.id ORDER BY u.id LIMIT $offset,$perPage")->fetchAll();
+
+// 非超管看不到也不能授予 admin 角色；admin 账号只能由超管管理。
+$roleRows = $pdo->query("SELECT id, name, description FROM roles")->fetchAll(PDO::FETCH_ASSOC);
+$roles = []; $roleDescs = [];
+foreach ($roleRows as $rr) {
+    if (!$isSuperAdmin && $rr['name'] === 'admin') continue;
+    $roles[$rr['id']] = $rr['name'];
+    $roleDescs[$rr['id']] = $rr['description'];
+}
+$roleIsAdmin = function ($roleId) use ($roleRows) {
+    $roleId = intval($roleId);
+    foreach ($roleRows as $rr) {
+        if (intval($rr['id']) === $roleId && $rr['name'] === 'admin') return true;
+    }
+    return false;
+};
+$userIsAdmin = function ($uid) use ($pdo) {
+    $st = $pdo->prepare("SELECT 1 FROM users u LEFT JOIN roles r ON u.role_id=r.id WHERE u.id=? AND r.name='admin' LIMIT 1");
+    $st->execute([intval($uid)]);
+    return (bool)$st->fetchColumn();
+};
+$countActiveAdmins = function ($excludeUid = 0) use ($pdo) {
+    $st = $pdo->prepare("SELECT COUNT(*) FROM users u LEFT JOIN roles r ON u.role_id=r.id WHERE r.name='admin' AND u.status=1 AND u.id<>?");
+    $st->execute([intval($excludeUid)]);
+    return intval($st->fetchColumn());
+};
 
 // 冻结/解冻改为POST操作（安全）
 $getAction = $_POST['action'] ?? '';
 $getUid = intval($_POST['id'] ?? 0);
 if ($getUid > 0 && $getAction === 'freeze_unfreeze') {
-    if ($getUid != get_user_id()) {
-        csrf_verify();
-        $status = $_POST['new_status'] ?? '';
-        $newStatus = $status === '0' ? 0 : 1;
+    if ($getUid == get_user_id()) {
+        redirect('users.php');
+    }
+    csrf_verify();
+    $status = $_POST['new_status'] ?? '';
+    $newStatus = $status === '0' ? 0 : 1;
+    if (!$isSuperAdmin && $userIsAdmin($getUid)) {
+        $error = '无权冻结或解冻管理员账号';
+    } elseif ($newStatus === 0 && $userIsAdmin($getUid) && $countActiveAdmins($getUid) <= 0) {
+        $error = '必须保留至少一个启用的管理员账号';
+    } else {
         $pdo->prepare("UPDATE users SET status=? WHERE id=?")->execute([$newStatus, $getUid]);
         add_log(get_user_id(), 'update', 'users', ($newStatus?'解冻':'冻结')."用户ID: $getUid");
+        redirect('users.php');
     }
-    redirect('users.php');
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -52,19 +81,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 return null;
             };
             if ($id > 0) {
-                $sql = "UPDATE users SET username=?,real_name=?,email=?,phone=?,role_id=?,status=?";
-                $params = [$username,$realName,$email,$phone,$roleId,$status];
-                if ($password) {
-                    $e = $pwdError($password);
-                    if ($e) { $error = $e; }
-                    else { $sql .= ",password=?"; $params[]=password_hash($password,PASSWORD_DEFAULT); }
-                }
-                if (!isset($error)) {
-                    $pdo->prepare($sql . " WHERE id=?")->execute(array_merge($params, [$id]));
-                    add_log(get_user_id(), 'update', 'users', "修改用户: $username");
+                $targetIsAdmin = $userIsAdmin($id);
+                $targetRoleIsAdmin = $roleIsAdmin($roleId);
+                if (!$isSuperAdmin && $targetIsAdmin) {
+                    $error = '无权修改管理员账号';
+                } elseif (!$isSuperAdmin && $targetRoleIsAdmin) {
+                    $error = '无权授予管理员角色';
+                } elseif ($targetIsAdmin && (!$targetRoleIsAdmin || $status !== 1) && $countActiveAdmins($id) <= 0) {
+                    $error = '必须保留至少一个启用的管理员账号';
+                } else {
+                    $sql = "UPDATE users SET username=?,real_name=?,email=?,phone=?,role_id=?,status=?";
+                    $params = [$username,$realName,$email,$phone,$roleId,$status];
+                    if ($password) {
+                        $e = $pwdError($password);
+                        if ($e) { $error = $e; }
+                        else { $sql .= ",password=?"; $params[]=password_hash($password,PASSWORD_DEFAULT); }
+                    }
+                    if (!isset($error)) {
+                        $pdo->prepare($sql . " WHERE id=?")->execute(array_merge($params, [$id]));
+                        add_log(get_user_id(), 'update', 'users', "修改用户: $username");
+                    }
                 }
             } else {
-                if (empty($password)) { $error = '密码不能为空'; }
+                if (!$isSuperAdmin && $roleIsAdmin($roleId)) {
+                    $error = '无权创建管理员账号';
+                } elseif (empty($password)) { $error = '密码不能为空'; }
                 else if ($e = $pwdError($password)) { $error = $e; }
                 else {
                     $pdo->prepare("INSERT INTO users (username,password,real_name,email,phone,role_id,status,created_at) VALUES (?,?,?,?,?,?,?,?)")->execute([$username,password_hash($password,PASSWORD_DEFAULT),$realName,$email,$phone,$roleId,$status,date('Y-m-d H:i:s')]);
@@ -75,11 +116,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!isset($error)) redirect('users.php');
     } elseif ($action === 'delete') {
         $id = intval($_POST['id'] ?? 0);
-        if ($id != get_user_id()) {
+        if ($id == get_user_id()) {
+            redirect('users.php');
+        }
+        if (!$isSuperAdmin && $userIsAdmin($id)) {
+            $error = '无权删除管理员账号';
+        } elseif ($userIsAdmin($id) && $countActiveAdmins($id) <= 0) {
+            $error = '必须保留至少一个启用的管理员账号';
+        } else {
             $pdo->prepare("DELETE FROM users WHERE id=?")->execute([$id]);
             add_log(get_user_id(), 'delete', 'users', "删除用户ID: $id");
         }
-        redirect('users.php');
+        if (!isset($error)) redirect('users.php');
     }
 }
 ?>
@@ -101,8 +149,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <td><?=htmlspecialchars($u['email']?:'-')?></td><td><?=$u['last_login']?:'-'?></td>
     <td><?=$u['status']?'<span class="badge badge-success">启用</span>':'<span class="badge badge-gray">禁用</span>'?></td>
     <td>
+        <?php if ($isSuperAdmin || empty($u['is_admin'])): ?>
         <button class="btn btn-sm btn-outline" data-user="<?=htmlspecialchars(json_encode($u, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT))?>" onclick="editUser(JSON.parse(this.getAttribute('data-user')))"><i class="fa-solid fa-pen"></i></button>
-        <?php if($u['id']!=get_user_id()): ?>
+        <?php endif; ?>
+        <?php if($u['id']!=get_user_id() && ($isSuperAdmin || empty($u['is_admin']))): ?>
         <form method="post" style="display:inline" onsubmit="return confirm('<?=$u['status']==1?'确定冻结该用户？冻结后无法登录':'确定解冻该用户？'?>')">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="freeze_unfreeze">

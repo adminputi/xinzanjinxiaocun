@@ -9,7 +9,9 @@ $customerId = intval($_GET['customer_id'] ?? 0);
 
 // 账龄统一由 get_ar_by_customer 计算：应收余额 = 订单总额 - 已收 + 期初 - 已确认退货
 // 期初应收归入 90 天以上，与首页看板、应收应付、客户对账完全同一口径
-$agings = array_values(array_filter(get_ar_by_customer($customerId), function ($r) {
+// 数据范围（2026-11-25 统一）：未勾 sales_view_all 只看自己客户的账龄
+$seeAllAging = check_sales_all();
+$agings = array_values(array_filter(get_ar_by_customer($customerId, ['owner_user_id' => $seeAllAging ? 0 : get_user_id()]), function ($r) {
     return $r['balance'] > 0.005;
 }));
 

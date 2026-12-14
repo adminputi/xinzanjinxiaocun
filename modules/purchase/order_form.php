@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('purchase_order');
 $pdo = getDB();
+require_once __DIR__ . '/../../includes/migration.php';
+run_migrations();
 
 $id = intval($_GET['id'] ?? 0);
 $order = null;
@@ -24,7 +26,7 @@ $suppliers = get_options('suppliers', 'id', 'name', 'status=1');
 $warehouses = get_options('warehouses', 'id', 'name', 'status=1');
 $employees = get_options('users', 'id', 'real_name', 'status=1');
 // 产品列表转为JSON供前端弹窗搜索使用
-$products = $pdo->query("SELECT id, sku, name, spec, image, purchase_price, (SELECT name FROM units WHERE id=unit_id) as unit_name FROM products WHERE status=1 ORDER BY id")->fetchAll();
+$products = $pdo->query("SELECT id, sku, name, spec, image, purchase_price, (SELECT name FROM units WHERE id=unit_id) as unit_name FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();

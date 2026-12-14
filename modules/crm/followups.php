@@ -26,8 +26,8 @@ $today = date('Y-m-d');
 $where = '';
 $params = [];
 
-// 权限过滤：业务经理只看自己客户的跟进（管理员看全部）
-if (!$isAdmin) {
+// 权限过滤：业务经理只看自己客户的跟进；勾了 crm_view_all 的（如销售经理）看全部
+if (!check_crm_all()) {
     $where .= " AND c.owner_id=?";
     $params[] = $userId;
 }
@@ -69,12 +69,11 @@ $pages = ceil($total / $perPage);
 // 今日待跟进按计划时间升序（逾期的排最前），其余按记录时间倒序
 $orderBy = ($tab === 'today_pending') ? 'f.next_follow_at ASC' : 'f.created_at DESC';
 
-// done_after_at：本条记录的「计划跟进时间」之后，该客户最早的跟进时间
-// 有值 = 计划逾期后补过跟进（不再标红）；NULL = 一次都没跟进（真逾期）
+// done_after_at：本条记录之后该客户最早的跟进时间（口径见 sql_follow_done_after，与 sql_follow_pending 一致）
+// 有值 = 这条计划之后已经跟进过了（不再标红，显示提前/当天/逾期几天后跟进）；NULL = 之后再没跟进过（真逾期）
 $sql = "SELECT f.*, c.name as customer_name, c.phone as customer_phone, c.in_pool, IFNULL(c.intended_product,'') as intended_product,
     u.real_name as user_name, ue.real_name as updated_by_name,
-    (SELECT MIN(f2.created_at) FROM customer_followups f2
-      WHERE f2.customer_id = f.customer_id AND f2.created_at > f.next_follow_at) AS done_after_at,
+    " . sql_follow_done_after() . " AS done_after_at,
     (SELECT COUNT(*) FROM customer_followups f4 WHERE f4.customer_id = f.customer_id) AS follow_cnt
     FROM customer_followups f
     LEFT JOIN customers c ON f.customer_id=c.id
@@ -92,7 +91,7 @@ $badgeColors = ['电话'=>'info','微信'=>'success','面谈'=>'primary','拜访
 // 各Tab数量统计
 $baseWhere = '';
 $baseParams = [];
-if (!$isAdmin) { $baseWhere .= " AND c.owner_id=?"; $baseParams[] = $userId; }
+if (!check_crm_all()) { $baseWhere .= " AND c.owner_id=?"; $baseParams[] = $userId; }
 
 $countAll = $pdo->prepare("SELECT COUNT(*) FROM customer_followups f LEFT JOIN customers c ON f.customer_id=c.id WHERE 1=1 $baseWhere $latestCond");
 $countAll->execute($baseParams);
@@ -190,11 +189,11 @@ $tabDoneCount = $countDone->fetchColumn();
     <td><?php if ($f['next_follow_at']): ?><?=format_datetime_short($f['next_follow_at'])?>
         <?php if ($planSt['state'] === 'overdue'): ?>
         <div style="font-size:11px;color:var(--danger);font-weight:600;">已逾期<?=$planSt['days']>0?$planSt['days'].'天':''?></div>
-        <?php elseif ($planSt['state'] === 'late_done'): ?>
-        <div style="font-size:11px;color:var(--gray-500);" title="实际跟进：<?=htmlspecialchars($planSt['done_at'])?>"><i class="fa-solid fa-circle-check" style="margin-right:2px;"></i><?=$planSt['days']>0?'逾期'.$planSt['days'].'天后跟进':'当天已跟进'?></div>
+        <?php elseif ($planSt['state'] === 'done'): ?>
+        <div style="font-size:11px;color:<?=follow_done_color($planSt['days'])?>;" title="实际跟进：<?=htmlspecialchars($planSt['done_at'])?>"><i class="fa-solid fa-circle-check" style="margin-right:2px;"></i><?=follow_done_label($planSt['days'])?></div>
         <?php endif; ?>
     <?php else: ?>-<?php endif; ?></td>
-    <td><?php if ($f['attachment']): $an = $f['attachment_name'] ?? ''; ?><a href="../../<?=htmlspecialchars($f['attachment'])?>" target="_blank" download="<?=htmlspecialchars($an)?>" title="<?=htmlspecialchars($an ?: '查看附件')?>">📎 <?=htmlspecialchars($an ? (mb_strlen($an) > 12 ? mb_substr($an, 0, 12) . '...' : $an) : '附件')?></a><?php else: ?>-<?php endif; ?></td>
+    <td><?php if ($f['attachment']): ?><?= attachment_html($f['attachment'], $f['attachment_name'] ?? '') ?><?php else: ?>-<?php endif; ?></td>
     <td><?=date('m-d H:i',strtotime($f['created_at']))?></td>
     <td>
         <button class="btn btn-sm btn-outline" onclick="viewFollowup(<?=$f['id']?>)" title="查看详情"><i class="fa-solid fa-eye"></i></button>
@@ -271,7 +270,7 @@ $tabDoneCount = $countDone->fetchColumn();
                     <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick('[name=next_follow_at]',7)">一周后 09:00</button>
                     <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick('[name=next_follow_at]',null)">清除</button>
                 </div>
-                <small style="color:var(--gray-500);">留空表示暂不计划下次跟进</small>
+                <small style="color:var(--gray-500);">留空表示暂不计划下次跟进；不能填写早于当前的时间</small>
             </div>
             <div class="form-group">
                 <label class="form-label">附件（留空则不替换）</label>
@@ -314,7 +313,7 @@ function viewFollowup(id){
             html += '<tr><td style="color:var(--gray-500);">跟进时间</td><td>'+escHtml(f.created_at||'')+'</td></tr>';
             html += '<tr><td style="color:var(--gray-500);">计划下次</td><td>'+escHtml(f.next_follow_at?fmtPlanFollow(f.next_follow_at):'无')+'</td></tr>';
             html += '<tr><td style="color:var(--gray-500);">跟进内容</td><td style="white-space:pre-wrap;">'+escHtml(f.content||'')+'</td></tr>';
-            if(f.attachment){html += '<tr><td style="color:var(--gray-500);">附件</td><td><a href="../../'+escHtml(f.attachment)+'" target="_blank" download="'+escHtml(f.attachment_name||'')+'" title="'+escHtml(f.attachment_name||'')+'">📎 '+escHtml(f.attachment_name||'查看附件')+'</a></td></tr>';}
+            if(f.attachment){html += '<tr><td style="color:var(--gray-500);">附件</td><td>'+attachmentHtml(f.attachment, f.attachment_name||'')+'</td></tr>';}
             html += '</table>';
             document.getElementById('fuDetailContent').innerHTML=html;
             var hid = document.getElementById('fuDetailId');
@@ -376,8 +375,7 @@ function editFollowup(id){
         var rmWrap = document.getElementById('efRemoveWrap');
         var cur = document.getElementById('efCurrentAttach');
         if(f.attachment){
-            var nm = f.attachment_name || '查看附件';
-            cur.innerHTML = '当前：<a href="../../'+escHtml(f.attachment)+'" target="_blank" download="'+escHtml(f.attachment_name||'')+'">📎 '+escHtml(nm)+'</a>';
+            cur.innerHTML = '当前：' + attachmentHtml(f.attachment, f.attachment_name||'');
             rmWrap.style.display = 'block';
         } else {
             cur.innerHTML = '当前：无附件';

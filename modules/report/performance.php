@@ -13,6 +13,14 @@ $viewEmployeeId = intval($_GET['view_employee'] ?? 0);
 $viewOrdersEmpId = intval($_GET['orders_employee'] ?? 0);
 $orderPage = max(1, intval($_GET['opage'] ?? 1));
 
+// 数据范围（2026-11-25 统一）：未勾 sales_view_all 的只能看自己的业绩
+// （其他人行、业务员下拉、他人订单弹窗全部收紧），勾了才是全公司排名
+$seeAllPerf = check_sales_all();
+if (!$seeAllPerf) {
+    $employeeId = intval(get_user_id());      // 强制只看自己
+    $viewEmployeeId = intval(get_user_id());  // 他人详情/订单弹窗一律强制为本人
+    $viewOrdersEmpId = intval(get_user_id());
+}
 $empFilter = $employeeId>0 ? "AND so.employee_id=$employeeId" : "";
 $prodFilter = $productId>0 ? "AND soi.product_id=$productId" : "";
 
@@ -22,10 +30,14 @@ $whereJoin = "AND so.order_date BETWEEN ? AND ? AND so.status NOT IN('draft','ca
 $params = [$dateFrom, $dateTo];
 if ($prodFilter) {
     // 有产品筛选时，需要用子查询
+    // 回款列用现金口径（2026-11-16）：扣掉返款折让——提成/业绩按客户实际打款算，
+    // 折让是公司返还给客户的部分，不能算业务员回款；折让单独列出来（方案C：回款率能验算）
+    $cashRecvP = sql_cash_received('so');
     $stmt = $pdo->prepare("SELECT e.id, e.real_name as name, '' as department, e.phone, '' as position,
         COUNT(DISTINCT so.id) as order_count,
         COALESCE(SUM(so.total_amount),0) as total_amount,
-        COALESCE(SUM(so.received_amount),0) as received_amount
+        COALESCE(SUM($cashRecvP),0) as received_amount,
+        COALESCE(SUM(" . sql_rebate_total('so') . "),0) as rebate_amount
     FROM users e
     LEFT JOIN sales_orders so ON e.id=so.employee_id AND so.order_date BETWEEN ? AND ? AND so.status NOT IN('draft','cancelled')
     WHERE e.status=1 $empFilter
@@ -33,10 +45,13 @@ if ($prodFilter) {
     GROUP BY e.id ORDER BY total_amount DESC");
     $stmt->execute([$dateFrom, $dateTo, $productId]);
 } else {
+    // 回款列用现金口径（2026-11-16），同上
+    $cashRecvP = sql_cash_received('so');
     $stmt = $pdo->prepare("SELECT e.id, e.real_name as name, '' as department, e.phone, '' as position,
         COUNT(DISTINCT so.id) as order_count,
         COALESCE(SUM(so.total_amount),0) as total_amount,
-        COALESCE(SUM(so.received_amount),0) as received_amount
+        COALESCE(SUM($cashRecvP),0) as received_amount,
+        COALESCE(SUM(" . sql_rebate_total('so') . "),0) as rebate_amount
     FROM users e
     LEFT JOIN sales_orders so ON e.id=so.employee_id AND so.order_date BETWEEN ? AND ? AND so.status NOT IN('draft','cancelled')
     WHERE e.status=1
@@ -89,9 +104,9 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
     <input type="date" name="date_from" class="form-control" value="<?=$dateFrom?>" style="min-width:130px;">
     <span>至</span>
     <input type="date" name="date_to" class="form-control" value="<?=$dateTo?>" style="min-width:130px;">
-    <select name="employee_id" class="form-control" style="min-width:140px;">
-        <option value="0">全部业务员</option>
-        <?php foreach($employees as $k=>$v): ?><option value="<?=$k?>" <?=$employeeId==$k?'selected':''?>><?=$v?></option><?php endforeach; ?>
+    <select name="employee_id" class="form-control" style="min-width:140px;" <?=$seeAllPerf ? '' : 'disabled title="仅可查看本人业绩"'?>>
+        <?php if ($seeAllPerf): ?><option value="0">全部业务员</option><?php endif; ?>
+        <?php foreach($employees as $k=>$v): if (!$seeAllPerf && intval($k) !== intval(get_user_id())) continue; ?><option value="<?=$k?>" <?=$employeeId==$k?'selected':''?>><?=$v?></option><?php endforeach; ?>
     </select>
     <select name="product_id" class="form-control" style="min-width:140px;">
         <option value="0">全部产品</option>
@@ -108,7 +123,7 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
 
 <div class="card"><div class="card-body" style="padding:0;"><div class="table-container">
 <table>
-<thead><tr><th>排名</th><th>业务员</th><th>部门</th><th>职位</th><th>订单数</th><th>销售金额</th><th>已收金额</th><th>回款率</th><th>业绩占比</th></tr></thead>
+<thead><tr><th>排名</th><th>业务员</th><th>部门</th><th>职位</th><th>订单数</th><th>销售金额</th><th>已收（现金）</th><th>返款折让</th><th>回款率</th><th>业绩占比</th></tr></thead>
 <tbody>
 <?php if ($performances): foreach ($performances as $i => $p): ?>
 <tr>
@@ -119,11 +134,13 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
     <td><a href="?date_from=<?=$dateFrom?>&date_to=<?=$dateTo?>&employee_id=<?=$employeeId?>&product_id=<?=$productId?>&orders_employee=<?=$p['id']?>" class="badge badge-info" style="cursor:pointer;text-decoration:none;" title="点击查看订单列表"><?=$p['order_count']?></a></td>
     <td><strong>¥<?=format_money($p['total_amount'])?></strong></td>
     <td style="color:var(--success)">¥<?=format_money($p['received_amount'])?></td>
-    <td><?=$p['total_amount']>0?round($p['received_amount']/$p['total_amount']*100,1).'%':'0%'?></td>
+    <td style="color:var(--warning)"><?=floatval($p['rebate_amount'] ?? 0) > 0.005 ? '¥' . format_money($p['rebate_amount']) : '-'?></td>
+    <?php // 回款率 =（现金 + 折让）/ 销售额：折让让订单收清，不算没收齐（2026-11-16 方案C） ?>
+    <td><?=pay_ratio($p['received_amount'], $p['rebate_amount'] ?? 0, $p['total_amount'])?>%</td>
     <td><?=$totalAmount>0?round($p['total_amount']/$totalAmount*100,1).'%':'0%'?></td>
 </tr>
 <?php endforeach; else: ?>
-<tr><td colspan="9"><div class="empty-state"><i class="fa-solid fa-medal"></i><p>暂无业绩数据</p></div></td></tr>
+<tr><td colspan="10"><div class="empty-state"><i class="fa-solid fa-medal"></i><p>暂无业绩数据</p></div></td></tr>
 <?php endif; ?>
 </tbody>
 </table></div></div></div>
@@ -171,12 +188,12 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
     </div>
     <div class="modal-body" style="padding:0;">
         <div class="table-container"><table>
-            <thead><tr><th>单号</th><th>客户</th><th>日期</th><th>金额</th><th>已收</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>单号</th><th>客户</th><th>日期</th><th>金额</th><th>已收（含折让）</th><th>状态</th><th>操作</th></tr></thead>
             <tbody>
             <?php if($empOrders): foreach($empOrders as $eo): ?>
             <tr>
                 <td><strong><?=$eo['bill_no']?></strong></td>
-                <td><?=htmlspecialchars($eo['customer_name']?:'-')?></td>
+                <td><?=customer_link($eo['customer_id'] ?? 0, $eo['customer_name'])?></td>
                 <td><?=$eo['order_date']?></td>
                 <td>¥<?=format_money($eo['total_amount'])?></td>
                 <td>¥<?=format_money($eo['received_amount'])?></td>

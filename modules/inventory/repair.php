@@ -43,6 +43,7 @@ function repair_apply(PDO $pdo, array $pairs, string $remark): int {
 
 $action = $_POST['action'] ?? '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($action, ['fix', 'fix_all'], true)) {
+    require_write_access();
     // 自行校验 CSRF：失败时回到本页并提示，避免 csrf_verify() 直接 die 出一个没有导航的“空白页”
     if (!csrf_is_valid($_POST['_csrf_token'] ?? '')) {
         csrf_regenerate();

@@ -540,6 +540,7 @@ if ($action === 'add_after_sales') {
 if (in_array($action, ['edit_process','delete_process','edit_after_sales','delete_after_sales'])) {
     // csrf_verify 失败会 die(HTML)，对 AJAX 不友好，自己校验返回 JSON
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        require_write_access();
         $token = $_POST['_csrf_token'] ?? '';
         if (!csrf_is_valid($token)) {
             csrf_regenerate();

@@ -9,31 +9,26 @@ $categoryId = intval($_GET['category_id'] ?? 0);
 $employeeId = intval($_GET['employee_id'] ?? 0);
 $warehouseId = intval($_GET['warehouse_id'] ?? 0);
 
-// 注意：sales_outstocks.employee_id 存的是操作人（当前登录用户），不是业务员。
-// 业务员名称存在 salesperson_name 文本字段。需要通过 users 表的 real_name 字段匹配。
-$employeeName = '';
-if ($employeeId) {
-    $stmt = $pdo->prepare("SELECT real_name FROM users WHERE id=?");
-    $stmt->execute([$employeeId]);
-    $employeeName = $stmt->fetchColumn();
-}
-
-$where = "WHERE so.status='confirmed' AND so.outstock_date BETWEEN ? AND ?";
+// 2026-11-04 起 sales_outstocks.employee_id 统一存业务员（不再是操作人），
+// 存量数据已由迁移 fix_doc_owner_transfer 修正，业务员筛选直接按 employee_id 精确匹配，
+// 不再用 salesperson_name 文本比对（重名/改名都会出错）
+// 2026-11-28 方案C：抵账/非销售出库（biz_type='barter'）不计销售额
+$where = "WHERE so.status='confirmed' AND so.biz_type='normal' AND so.outstock_date BETWEEN ? AND ?";
 $params = [$dateFrom, $dateTo];
 if ($categoryId) { $where .= " AND p.category_id=?"; $params[]=$categoryId; }
-if ($employeeName !== '' && $employeeName !== false) { $where .= " AND so.salesperson_name=?"; $params[]=$employeeName; }
+if ($employeeId > 0) { $where .= " AND so.employee_id=?"; $params[]=$employeeId; }
 if ($warehouseId && $warehouseId>0) { $where .= " AND so.warehouse_id=?"; $params[]=$warehouseId; }
 
 // 汇总查询和趋势查询的WHERE（不包含 p.xxx 的条件）
-$aggWhere = "WHERE so.status='confirmed' AND so.outstock_date BETWEEN ? AND ?";
+$aggWhere = "WHERE so.status='confirmed' AND so.biz_type='normal' AND so.outstock_date BETWEEN ? AND ?";
 $aggParams = [$dateFrom, $dateTo];
-if ($employeeName !== '' && $employeeName !== false) { $aggWhere .= " AND so.salesperson_name=?"; $aggParams[]=$employeeName; }
+if ($employeeId > 0) { $aggWhere .= " AND so.employee_id=?"; $aggParams[]=$employeeId; }
 if ($warehouseId && $warehouseId>0) { $aggWhere .= " AND so.warehouse_id=?"; $aggParams[]=$warehouseId; }
 if ($categoryId) {
     // 分类筛选需要JOIN到items和products
-    $aggWhere = "WHERE so.status='confirmed' AND so.outstock_date BETWEEN ? AND ? AND so.id IN (SELECT oi.outstock_id FROM sales_outstock_items oi JOIN products p ON oi.product_id=p.id WHERE p.category_id=?)";
+    $aggWhere = "WHERE so.status='confirmed' AND so.biz_type='normal' AND so.outstock_date BETWEEN ? AND ? AND so.id IN (SELECT oi.outstock_id FROM sales_outstock_items oi JOIN products p ON oi.product_id=p.id WHERE p.category_id=?)";
     $aggParams = [$dateFrom, $dateTo, $categoryId];
-    if ($employeeName !== '' && $employeeName !== false) { $aggWhere .= " AND so.salesperson_name=?"; $aggParams[]=$employeeName; }
+    if ($employeeId > 0) { $aggWhere .= " AND so.employee_id=?"; $aggParams[]=$employeeId; }
     if ($warehouseId && $warehouseId>0) { $aggWhere .= " AND so.warehouse_id=?"; $aggParams[]=$warehouseId; }
 }
 

@@ -5,7 +5,7 @@ $pdo = getDB();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
-    $allowedKeys = ['site_name', 'company_name', 'company_address', 'company_phone', 'low_stock_days', 'items_per_page', 'captcha_enabled', 'print_tracking_code', 'allow_negative_stock', 'auth_server_url', 'auth_api_key', 'auth_api_secret'];
+    $allowedKeys = ['site_name', 'company_name', 'company_address', 'company_phone', 'low_stock_days', 'items_per_page', 'timezone', 'captcha_enabled', 'print_tracking_code', 'allow_negative_stock', 'auth_server_url', 'auth_api_key', 'auth_api_secret'];
     foreach ($_POST as $key => $val) {
         if (in_array($key, $allowedKeys)) {
             // 使用预处理语句安全查询
@@ -27,6 +27,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $settings = [];
 $rows = $pdo->query("SELECT setting_key, setting_value FROM system_settings")->fetchAll();
 foreach ($rows as $r) { $settings[$r['setting_key']] = $r['setting_value']; }
+
+// 时区选项：只列常用的（值必须是 PHP 能识别的时区标识符，新增时照抄格式即可）。
+// 未设置时按「中国标准时间」处理 —— 与 install 生成的 config/database.php 里的默认保持一致。
+$tzOptions = [
+    'Asia/Shanghai'    => '中国标准时间 (UTC+8)',
+    'Asia/Hong_Kong'   => '香港 (UTC+8)',
+    'Asia/Singapore'   => '新加坡 (UTC+8)',
+    'Asia/Bangkok'     => '曼谷 (UTC+7)',
+    'Asia/Dubai'       => '迪拜 (UTC+4)',
+    'Asia/Tokyo'       => '东京 (UTC+9)',
+    'Europe/London'    => '伦敦 (UTC+0/+1)',
+    'America/New_York' => '纽约 (UTC-5/-4)',
+    'UTC'              => 'UTC 标准时间',
+];
+$currentTz = $settings['timezone'] ?? 'Asia/Shanghai';
 ?>
 
 <div class="page-header">
@@ -96,6 +111,17 @@ foreach ($rows as $r) { $settings[$r['setting_key']] = $r['setting_value']; }
                     </select>
                     <small style="color:var(--gray-500);">禁止时，出库/退货/库存调整/调拨等扣减操作若导致库存为负会被拦截并提示。历史数据已存在负库存的，请先到「库存校验」处理。</small>
                 </div>
+                <div class="form-group">
+                    <label class="form-label">系统时区</label>
+                    <select name="timezone" class="form-control">
+                        <?php foreach ($tzOptions as $tzVal => $tzLabel): ?>
+                        <option value="<?=htmlspecialchars($tzVal)?>" <?= $currentTz === $tzVal ? 'selected' : '' ?>><?=htmlspecialchars($tzLabel)?></option>
+                        <?php endforeach; ?>
+                    </select>
+                    <small style="color:var(--gray-500);">影响所有日期时间的显示与「当前时间」默认值（如收款日期），保存后生效。该时区下的当前时间：
+                        <strong><?=htmlspecialchars((new DateTime('now', new DateTimeZone(in_array($currentTz, array_keys($tzOptions), true) ? $currentTz : 'Asia/Shanghai')))->format('Y-m-d H:i'))?></strong>
+                    </small>
+                </div>
             </div>
         </div>
         <div class="modal-footer" style="border-top:1px solid var(--gray-200);padding:16px 20px;">
@@ -115,17 +141,20 @@ foreach ($rows as $r) { $settings[$r['setting_key']] = $r['setting_value']; }
         <div class="card-body">
             <div class="form-group">
                 <label class="form-label">授权服务器地址</label>
-                <input type="url" name="auth_server_url" class="form-control" value="<?=htmlspecialchars($settings['auth_server_url'] ?: 'http://auth.92q.net/')?>" placeholder="https://auth.example.com">
+                <?php // 全新安装时 system_settings 里还没有 auth_* 这三个键（install/schema.sql 现已预置，
+                      // 但用户可能手工清过库），必须用 ?? 兜「键不存在」——?: 不会抑制 Undefined array key，
+                      // PHP 8 下警告文本会被拼进 value 属性（2026-11-12 全新安装事故）?>
+                <input type="url" name="auth_server_url" class="form-control" value="<?=htmlspecialchars(($settings['auth_server_url'] ?? '') ?: 'http://auth.92q.net/')?>" placeholder="https://auth.example.com">
                 <small style="color:var(--gray-500);">从代理商处获取的授权服务器URL</small>
             </div>
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">API Key</label>
-                    <input type="text" name="auth_api_key" class="form-control" value="<?=htmlspecialchars($settings['auth_api_key'] ?: '')?>" placeholder="ak_xxxxxxxxxxxx" style="font-family:monospace;">
+                    <input type="text" name="auth_api_key" class="form-control" value="<?=htmlspecialchars($settings['auth_api_key'] ?? '')?>" placeholder="ak_xxxxxxxxxxxx" style="font-family:monospace;">
                 </div>
                 <div class="form-group">
                     <label class="form-label">API Secret</label>
-                    <input type="password" name="auth_api_secret" class="form-control" value="<?=htmlspecialchars($settings['auth_api_secret'] ?: '')?>" placeholder="输入API Secret">
+                    <input type="password" name="auth_api_secret" class="form-control" value="<?=htmlspecialchars($settings['auth_api_secret'] ?? '')?>" placeholder="输入API Secret">
                 </div>
             </div>
             <?php if (!empty($settings['auth_server_url']) && !empty($settings['auth_api_key'])): ?>

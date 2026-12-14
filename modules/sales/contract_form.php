@@ -47,7 +47,13 @@ if (($_GET['ajax'] ?? '') === 'quote_info') {
     header('Content-Type: application/json; charset=utf-8');
     $qid = intval($_GET['id'] ?? 0);
     // 多带出客户的地址/联系人/电话：合同表单要据此生成顶部甲乙信息与签章文本的默认值
-    $st = $pdo->prepare("SELECT q.*, c.name as customer_name, c.address as customer_address, c.contact as customer_contact, c.phone as customer_phone
+    // 多带出「本单合计总金额」（价税合计 + 押金）：合同上写的总金额是这个数，
+    // 因为客户要付的就是它。财务口径的 total_amount（不含押金）留给收款核销，两套别混用
+    $st = $pdo->prepare("SELECT q.*,
+            (q.total_amount + COALESCE((SELECT SUM(i.quantity * i.deposit_price)
+                FROM sales_quote_items i WHERE i.quote_id=q.id), 0)) AS grand_total,
+            c.name as customer_name, c.address as customer_address, c.contact as customer_contact, c.phone as customer_phone,
+            c.type as customer_type, c.company as customer_company
         FROM sales_quotes q LEFT JOIN customers c ON q.customer_id=c.id WHERE q.id=?");
     $st->execute([$qid]);
     $q = $st->fetch();
@@ -63,7 +69,13 @@ if (($_GET['ajax'] ?? '') === 'quote_info') {
         'customer_address' => $q['customer_address'] ?: '',
         'customer_contact' => $q['customer_contact'] ?: '',
         'customer_phone'   => $q['customer_phone'] ?: '',
-        'total_amount'  => floatval($q['total_amount']),
+        // 甲方签约主体（2026-11-13）：企业客户默认用公司名称签约，个人用客户名称
+        'customer_type'    => ($q['customer_type'] ?? 'company') ?: 'company',
+        'customer_company' => $q['customer_company'] ?? '',
+        // 合同总金额 = 报价单的【本单合计总金额】（价税合计 + 押金），不是财务口径的 total_amount
+        'total_amount'  => floatval($q['grand_total']),
+        // Q7：报价单税率，前端用它把「价格说明」同步成含税/不含税文案
+        'tax_rate'      => floatval($q['tax_rate'] ?? 0),
         'quote_no'      => $q['bill_no'],
         'desc_first'    => $descInfo['first'],
         'desc_count'    => intval($descInfo['count']),
@@ -111,6 +123,23 @@ if ($id && contract_has_delivery($id)) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     $id           = intval($_POST['id'] ?? 0);
+    // 删除单个附件（2026-11-14 多文件版）：只从列表移除 + 删物理文件，合同本体不动
+    if (($_POST['action'] ?? '') === 'del_attachment') {
+        $stC = $pdo->prepare("SELECT attachment FROM sales_contracts WHERE id=?");
+        $stC->execute([$id]);
+        $list = contract_attachments($stC->fetchColumn());
+        $delIdx = intval($_POST['file_idx'] ?? -1);
+        if (isset($list[$delIdx])) {
+            // basename 防目录穿越：只允许删 uploads/ 目录下的文件
+            $real = realpath(UPLOAD_DIR . basename($list[$delIdx]['path']));
+            if ($real && strpos($real, realpath(UPLOAD_DIR)) === 0) { @unlink($real); }
+            unset($list[$delIdx]);
+            $upd = $pdo->prepare("UPDATE sales_contracts SET attachment=? WHERE id=?");
+            $upd->execute([json_encode(array_values($list), JSON_UNESCAPED_UNICODE) ?: null, $id]);
+            flash_set('附件已删除', 'success');
+        }
+        redirect('contract_form.php?id=' . $id);
+    }
     // 保存时的二次校验：表单可能是在出库前打开的，不重新判断就等于没锁
     if ($id && contract_has_delivery($id)) {
         flash_set(contract_delivery_lock_message($id) ?: '该合同下的订单已出库，不能修改合同条款');
@@ -131,6 +160,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // 乙方开户行 / 账号号码已移除（账号信息改由「乙方签章预设」整体带进 party_b_sign）
     $hotline      = trim($_POST['hotline'] ?? '');
     $partyAInfo   = trim($_POST['party_a_info'] ?? '');
+    // 甲方签约主体（2026-11-13）：下拉选中的名称文本，随单保存；列表/详情/正文同源显示
+    $partyAName   = trim($_POST['party_a_name'] ?? '');
     $partyBInfo   = trim($_POST['party_b_info'] ?? '');
     $partyASign   = trim($_POST['party_a_sign'] ?? '');
     $partyBSign   = trim($_POST['party_b_sign'] ?? '');
@@ -166,34 +197,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $balance = $totalAmount - $depositAmount;
         if ($balance < 0) $balance = 0;
 
-        // 附件上传（不传则保留原值）
-        $attachment = $contract['attachment'] ?? null;
+        // 附件上传（2026-11-14 多文件版）：本次上传的文件追加到已有列表，不再覆盖；
+        // 老合同的单路径字符串由 contract_attachments() 自动兼容
+        $attachmentList = contract_attachments($contract['attachment'] ?? '');
         if (!empty($_FILES['attachment']['name'])) {
-            $up = upload_file('attachment', ['jpg','jpeg','png','gif','webp','bmp','pdf','doc','docx'], 20 * 1024 * 1024);
-            if (!$up['success']) {
-                $err = '附件上传失败：' . ($up['message'] ?? '未知错误');
-            } else {
-                $attachment = $up['path'];
+            $upNames = $_FILES['attachment']['name'];
+            $fileCount = is_array($upNames) ? count($upNames) : 1;
+            for ($fi = 0; $fi < $fileCount; $fi++) {
+                $oneName = is_array($upNames) ? ($upNames[$fi] ?? '') : $upNames;
+                if ((string)$oneName === '') continue;
+                $up = upload_file('attachment', ['jpg','jpeg','png','gif','webp','bmp','pdf','doc','docx'], 20 * 1024 * 1024, $fi);
+                if (!$up['success']) {
+                    $err = '附件上传失败：' . ($up['message'] ?? '未知错误');
+                    break;
+                }
+                $attachmentList[] = ['path' => $up['path'], 'name' => (string)$up['original_name'], 'time' => date('Y-m-d H:i')];
             }
         }
+        $attachment = empty($attachmentList) ? null : json_encode($attachmentList, JSON_UNESCAPED_UNICODE);
 
         if (!$err) {
             $pdo->beginTransaction();
             try {
                 if ($id) {
                     $pdo->prepare("UPDATE sales_contracts SET
-                        quote_id=?, customer_id=?, total_amount=?, payment_type=?, deposit_amount=?, balance_amount=?,
+                        quote_id=?, customer_id=?, party_a_name=?, total_amount=?, payment_type=?, deposit_amount=?, balance_amount=?,
                         prep_days=?, payment_terms=?, purchase_desc=?, delivery_place=?, receiver_name=?, receiver_phone=?,
                         warranty=?, tax_note=?, hotline=?,
                         party_a_info=?, party_b_info=?, party_a_sign=?, party_b_sign=?, terms=?, template_id=?,
-                        sign_date=?, effective_date=?, expiry_date=?, employee_id=?, remark=?, attachment=?
+                        sign_date=?, effective_date=?, expiry_date=?, employee_id=?, remark=?, attachment=?, user_id=?
                         WHERE id=?")
-                        ->execute([
-                            $newQuoteId, $quote['customer_id'], $totalAmount, $paymentType, $depositAmount, $balance,
-                            $prepDays, $paymentTerms, $purchaseDesc, $deliveryPlace, $receiverName, $receiverPhone,
-                            $warranty, $taxNote, $hotline,
-                            $partyAInfo, $partyBInfo, $partyASign, $partyBSign, $terms, $templateId ?: null,
-                            $signDate ?: null, $effectiveDate ?: null, $expiryDate ?: null, $employeeId, $remark, $attachment, $id
+                    ->execute([
+                        $newQuoteId, $quote['customer_id'], $partyAName, $totalAmount, $paymentType, $depositAmount, $balance,
+                        $prepDays, $paymentTerms, $purchaseDesc, $deliveryPlace, $receiverName, $receiverPhone,
+                        $warranty, $taxNote, $hotline,
+                        $partyAInfo, $partyBInfo, $partyASign, $partyBSign, $terms, $templateId ?: null,
+                        $signDate ?: null, $effectiveDate ?: null, $expiryDate ?: null, $employeeId, $remark, $attachment, doc_owner_id($employeeId), $id
                         ]);
                     // 换了报价单：解绑旧的，允许其再次转合同/订单
                     if ($contract && $contract['quote_id'] != $newQuoteId) {
@@ -204,19 +243,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else {
                     $contractNo = generate_bill_no('HT');
                     $pdo->prepare("INSERT INTO sales_contracts
-                        (contract_no, customer_id, quote_id, template_id, total_amount, payment_type, deposit_amount, balance_amount,
+                        (contract_no, customer_id, party_a_name, quote_id, template_id, total_amount, payment_type, deposit_amount, balance_amount,
                          prep_days, payment_terms, purchase_desc, delivery_place, receiver_name, receiver_phone,
                          warranty, tax_note, hotline,
                          party_a_info, party_b_info, party_a_sign, party_b_sign,
                          terms, sign_date, effective_date, expiry_date,
                          employee_id, remark, attachment, user_id)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                         ->execute([
-                            $contractNo, $quote['customer_id'], $newQuoteId, $templateId ?: null, $totalAmount, $paymentType,
+                            $contractNo, $quote['customer_id'], $partyAName, $newQuoteId, $templateId ?: null, $totalAmount, $paymentType,
                             $depositAmount, $balance, $prepDays, $paymentTerms, $purchaseDesc, $deliveryPlace, $receiverName,
                             $receiverPhone, $warranty, $taxNote, $hotline,
                             $partyAInfo, $partyBInfo, $partyASign, $partyBSign, $terms,
-                            $signDate ?: null, $effectiveDate ?: null, $expiryDate ?: null, $employeeId, $remark, $attachment, get_user_id()
+                            $signDate ?: null, $effectiveDate ?: null, $expiryDate ?: null, $employeeId, $remark, $attachment, doc_owner_id($employeeId)
                         ]);
                     $id = $pdo->lastInsertId();
                     add_log(get_user_id(), 'create', 'sales_contract', "新增销售合同: $contractNo");
@@ -226,6 +265,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->prepare("UPDATE sales_quotes SET status='contracted', contract_id=? WHERE id=?")
                     ->execute([$id, $newQuoteId]);
 
+                // 归属人 = 指定业务员（管理员代建/移交），与客户归属人不一致时只提示不拦
+                $notice = doc_owner_mismatch_notice($pdo, doc_owner_id($employeeId), intval($quote['customer_id']));
+                if ($notice !== '') { flash_set($notice, 'warning'); }
                 $pdo->commit();
                 flash_set('合同已保存', 'success');
                 redirect('contract_view.php?id=' . $id);
@@ -240,7 +282,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // ===== 表单数据 =====
 // 可选报价单：未转出、未被占用的；编辑时补上当前关联的
-$st = $pdo->prepare("SELECT q.id, q.bill_no, q.total_amount, q.customer_id, c.name as customer_name
+// 下拉里显示的金额也是「本单合计总金额」：选了它就会作为合同总金额带进输入框，
+// 显示与最终值必须一致，否则用户看着 10 万选进去变成 12 万
+$st = $pdo->prepare("SELECT q.id, q.bill_no, q.customer_id, c.name as customer_name,
+        (q.total_amount + COALESCE((SELECT SUM(i.quantity * i.deposit_price)
+            FROM sales_quote_items i WHERE i.quote_id=q.id), 0)) AS grand_total
     FROM sales_quotes q LEFT JOIN customers c ON q.customer_id=c.id
     WHERE (q.status IN ('draft','withdrawn') AND q.contract_id IS NULL) OR q.id=?
     ORDER BY q.id DESC LIMIT 300");
@@ -248,15 +294,17 @@ $st->execute([$contract['quote_id'] ?? 0]);
 $quoteList = $st->fetchAll();
 
 $payTypes = $pdo->query("SELECT * FROM contract_payment_types WHERE status=1 ORDER BY sort, id")->fetchAll();
-// 乙方签章预设：管理员在「销售合同 → 乙方签章预设」维护，这里下拉选用，选中后整块填进签章文本
-$signPresets = $pdo->query("SELECT id, name, content, is_default FROM contract_sign_presets WHERE status=1 ORDER BY sort, id")->fetchAll();
+// 乙方主体预设（2026-11-13 由「乙方签章预设」升级）：管理员在「销售合同 → 乙方主体预设」维护。
+// 一套预设两种用途——签章文本整块填进 party_b_sign；公司名+地址用于报价单抬头与合同顶部乙方信息。
+$signPresets = $pdo->query("SELECT id, name, company_name, company_address, content, is_default FROM contract_sign_presets WHERE status=1 ORDER BY sort, id")->fetchAll();
 // 默认预设：新建合同且签章文本为空时自动带出，省一次选择。编辑已有合同不覆盖（$v 只在新建时取默认）
 $defaultPreset = '';
+$curPresetId = 0;
 foreach ($signPresets as $sp) {
-    if (!empty($sp['is_default'])) { $defaultPreset = (string)$sp['content']; break; }
+    if (!empty($sp['is_default'])) { $defaultPreset = (string)$sp['content']; $curPresetId = intval($sp['id']); break; }
 }
 $templates = $pdo->query("SELECT id, name FROM print_templates WHERE type='sales_contract' ORDER BY is_default DESC, id")->fetchAll();
-$employees = $pdo->query("SELECT id, real_name FROM users WHERE status=1 ORDER BY id")->fetchAll();
+$employees = $pdo->query("SELECT id, real_name, phone FROM users WHERE status=1 ORDER BY id")->fetchAll();
 
 // 业务员：非管理员只能签自己名下的合同（业绩归属跟着走）。
 // 前端锁死下拉，保存时 contract 里再强制覆盖一次，防止改 POST 挂到别人名下
@@ -269,11 +317,16 @@ if ($employeeLocked || !$employeeValue) $employeeValue = $currentUid;
 $hasCurrent = false;
 foreach ($employees as $e) { if (intval($e['id']) === $currentUid) { $hasCurrent = true; break; } }
 if (!$hasCurrent) {
-    $stU = $pdo->prepare("SELECT id, real_name FROM users WHERE id=?");
+    $stU = $pdo->prepare("SELECT id, real_name, phone FROM users WHERE id=?");
     $stU->execute([$currentUid]);
     $curUser = $stU->fetch();
     if ($curUser) $employees[] = $curUser;
 }
+
+// 业务员电话映射（2026-11-13）：乙方签章块的「联系电话」行自动跟随所选业务员。
+// 语义：乙方签章区的联系电话 = 乙方经办人（业务员）电话，不再是公司总机/预设写死的值
+$empPhoneMap = [];
+foreach ($employees as $e) { $empPhoneMap[intval($e['id'])] = (string)($e['phone'] ?? ''); }
 
 // 新建时的默认值：没建过合同 = 下面这些固定值；建过 = 继承「我自己」上一份合同的值。
 // 口径（2026-10-12 定）：价格说明固定「不含税不含运费」、热线固定 15612167779，
@@ -289,6 +342,25 @@ if (!$contract) {
     if ($last) {
         foreach ($defaults as $k => $v) { if (($last[$k] ?? '') !== '') $defaults[$k] = $last[$k]; }
     }
+}
+
+// Q7：税率自动带进「价格说明」（2026-10-26）
+// 价格说明原本固定「不含税不含运费」，但来源报价单可能是含税的（13% 等）——
+// 合同写着「不含税」、所附报价单却按含税计价，两份文件自相矛盾。
+// 所以这里按来源报价单的税率改写 tax_note 的默认值，含税与否都覆盖：
+// tax_note 的取值本来就取决于**本单**报价单，不适合沿用上一份合同的继承值。
+// ⚠️ 只改 $defaults（当合同该字段为空时的兜底值）：合同里 tax_note 已填的，
+//    $vd() 会返回合同自己的值，不会被这里盖掉 —— 用户手改过的内容必须保留
+$srcQuoteId = intval($contract['quote_id'] ?? $quoteId);
+if ($srcQuoteId > 0) {
+    $stTax = $pdo->prepare("SELECT tax_rate FROM sales_quotes WHERE id=?");
+    $stTax->execute([$srcQuoteId]);
+    $srcTaxRate = floatval($stTax->fetchColumn());
+    // 13.00 → 13、13.50 → 13.5，免得写成「含13.00%增值税」这种怪格式
+    $srcTaxText = rtrim(rtrim(number_format($srcTaxRate, 2, '.', ''), '0'), '.');
+    $defaults['tax_note'] = $srcTaxRate > 0
+        ? '含' . $srcTaxText . '%增值税，不含运费'
+        : '不含税不含运费';
 }
 
 $v = function($key, $default = '') use ($contract, $defaults) {
@@ -307,10 +379,11 @@ $vd = function($key, $default = '') use ($contract, $defaults) {
 $curQuoteId = $contract['quote_id'] ?? $quoteId;
 $curAmount  = $contract['total_amount'] ?? 0;
 $curCustomer= '';
-// 客户完整信息：表单要用它生成「顶部甲方信息」和「甲方签章文本」的默认值
-$custInfo = ['name'=>'', 'address'=>'', 'contact'=>'', 'phone'=>''];
+// 客户完整信息：表单要用它生成「顶部甲方信息」和「甲方签章文本」的默认值。
+// type/company（2026-11-13）：甲方签约主体下拉用——企业客户默认公司名称、个人客户名称
+$custInfo = ['name'=>'', 'address'=>'', 'contact'=>'', 'phone'=>'', 'type'=>'company', 'company'=>''];
 if ($curQuoteId) {
-    $stc = $pdo->prepare("SELECT c.name, c.address, c.contact, c.phone FROM sales_quotes q LEFT JOIN customers c ON q.customer_id=c.id WHERE q.id=?");
+    $stc = $pdo->prepare("SELECT c.name, c.address, c.contact, c.phone, c.type, c.company FROM sales_quotes q LEFT JOIN customers c ON q.customer_id=c.id WHERE q.id=?");
     $stc->execute([$curQuoteId]);
     if ($r = $stc->fetch()) {
         $custInfo = [
@@ -318,10 +391,14 @@ if ($curQuoteId) {
             'address' => $r['address'] ?: '',
             'contact' => $r['contact'] ?: '',
             'phone'   => $r['phone'] ?: '',
+            'type'    => ($r['type'] ?? 'company') ?: 'company',
+            'company' => $r['company'] ?: '',
         ];
     }
     $curCustomer = $custInfo['name'] ?: '-';
 }
+// 合同已存的甲方签约主体（编辑时下拉回显；空 = 老合同，回落客户名称）
+$savedPartyAName = trim((string)($contract['party_a_name'] ?? ''));
 
 // 采购描述为空就按所选报价单自动带出（可改）。
 // 覆盖两种场景：① 报价单「转合同」——后端先建合同再跳编辑页，此时合同已存在但描述还是空的；
@@ -332,7 +409,11 @@ $curPurchaseDesc = $contract ? (string)($contract['purchase_desc'] ?? '') : ($de
 $descInfo = ['first' => '', 'count' => 0];
 $descAuto = false;
 if (trim($curPurchaseDesc) === '' && $curQuoteId > 0) {
-    $stAmt = $pdo->prepare("SELECT total_amount FROM sales_quotes WHERE id=?");
+    // 采购说明里写的金额必须是【本单合计总金额】（价税合计 + 押金），
+    // 否则合同正文、附件报价单都写 12 万，唯独这句话里写 10 万，三处自相矛盾
+    $stAmt = $pdo->prepare("SELECT q.total_amount + COALESCE((SELECT SUM(i.quantity * i.deposit_price)
+            FROM sales_quote_items i WHERE i.quote_id=q.id), 0)
+        FROM sales_quotes q WHERE q.id=?");
     $stAmt->execute([$curQuoteId]);
     $descInfo = build_purchase_desc_info($pdo, $curQuoteId);
     $curPurchaseDesc = build_purchase_desc($pdo, $curQuoteId, floatval($stAmt->fetchColumn()));
@@ -343,6 +424,31 @@ if (trim($curPurchaseDesc) === '' && $curQuoteId > 0) {
 $companyName    = $pdo->query("SELECT setting_value FROM system_settings WHERE setting_key='company_name'")->fetchColumn() ?: SITE_NAME;
 $companyAddress = $pdo->query("SELECT setting_value FROM system_settings WHERE setting_key='company_address'")->fetchColumn() ?: '';
 $companyPhone   = $pdo->query("SELECT setting_value FROM system_settings WHERE setting_key='company_phone'")->fetchColumn() ?: '';
+
+// 报价单选了乙方主体预设 → 合同的签章文本和顶部乙方信息都跟着用同一套（2026-11-13）。
+// 这样「报价单上写的 A 公司」转成合同后不会变成系统设置里的 B 公司，两个文件永远一致。
+$srcPreset = null;
+if ($curQuoteId > 0) {
+    $stSp = $pdo->prepare("SELECT sign_preset_id FROM sales_quotes WHERE id=?");
+    $stSp->execute([$curQuoteId]);
+    $srcSpId = intval($stSp->fetchColumn());
+    if ($srcSpId > 0) {
+        foreach ($signPresets as $sp) {
+            if (intval($sp['id']) === $srcSpId) { $srcPreset = $sp; break; }
+        }
+    }
+}
+if ($srcPreset) {
+    $curPresetId = intval($srcPreset['id']);
+    if (trim((string)$srcPreset['content']) !== '') {
+        // 只在合同签章还空着时才有意义（$vd 会优先用合同已存的值，手改过的不覆盖）
+        $defaultPreset = (string)$srcPreset['content'];
+    }
+    if (trim((string)$srcPreset['company_name']) !== '') {
+        $companyName    = trim((string)$srcPreset['company_name']);
+        $companyAddress = trim((string)$srcPreset['company_address']);
+    }
+}
 
 // 合同上的乙方电话留经办业务员本人的（客户要能直接找到签合同的人）：
 // 优先取当前登录账号的电话，个人没维护才回退公司总机
@@ -380,7 +486,7 @@ require_once __DIR__ . '/../../includes/header.php';
                     <option value="">请选择报价单</option>
                     <?php foreach ($quoteList as $q): ?>
                     <option value="<?=$q['id']?>" <?= $curQuoteId == $q['id'] ? 'selected' : '' ?>>
-                        <?= htmlspecialchars($q['bill_no']) ?> — <?= htmlspecialchars($q['customer_name'] ?: '未指定客户') ?> — ¥<?= format_money($q['total_amount']) ?>
+                        <?= htmlspecialchars($q['bill_no']) ?> — <?= htmlspecialchars($q['customer_name'] ?: '未指定客户') ?> — ¥<?= format_money($q['grand_total']) ?>
                     </option>
                     <?php endforeach; ?>
                 </select>
@@ -389,6 +495,15 @@ require_once __DIR__ . '/../../includes/header.php';
             <div class="form-group">
                 <label class="form-label">甲方（客户）</label>
                 <div class="form-control" style="background:var(--gray-100);" id="customerText"><?= htmlspecialchars($curCustomer) ?></div>
+            </div>
+            <div class="form-group">
+                <label class="form-label">甲方签约主体</label>
+                <?php // 2026-11-13：企业客户默认用「公司名称」签约、个人用「客户名称」；选项来自客户资料，可切换。
+                      // data-saved 用于编辑老合同时回显已存的主体名（可能既不是客户名称也不是公司名称） ?>
+                <select name="party_a_name" id="partyANameSelect" class="form-control"
+                        data-saved="<?= htmlspecialchars($savedPartyAName) ?>"
+                        onchange="onPartyANameChange()"></select>
+                <small style="color:var(--gray-500);">选项来自客户资料；企业客户默认公司名称。切换后只替换「顶部甲方信息」的甲方一行，地址/联系人等手改内容保留</small>
             </div>
             <div class="form-group">
                 <label class="form-label">合同总金额(¥)</label>
@@ -404,7 +519,7 @@ require_once __DIR__ . '/../../includes/header.php';
                     <option selected><?= htmlspecialchars($lockedName) ?></option>
                 </select>
                 <?php else: ?>
-                <select name="employee_id" class="form-control">
+                <select name="employee_id" id="employeeId" class="form-control" onchange="onEmployeeChange()">
                     <option value="0">-</option>
                     <?php foreach ($employees as $e): ?>
                     <option value="<?=$e['id']?>" <?= $employeeValue == $e['id'] ? 'selected' : '' ?>><?= htmlspecialchars($e['real_name']) ?></option>
@@ -461,13 +576,13 @@ require_once __DIR__ . '/../../includes/header.php';
                 <label class="form-label">签章 · 乙方（账号 / 开户行等）</label>
                 <?php if ($signPresets): ?>
                 <select id="signPresetSelect" class="form-control" style="margin-bottom:6px;" onchange="onSignPresetChange()">
-                    <option value="">— 选择签章预设 —</option>
+                    <option value="">— 选择乙方主体预设 —</option>
                     <?php foreach ($signPresets as $sp): ?>
-                    <option value="<?= intval($sp['id']) ?>" data-content="<?= htmlspecialchars($sp['content'] ?? '') ?>"><?= htmlspecialchars($sp['name']) ?></option>
+                    <option value="<?= intval($sp['id']) ?>" data-content="<?= htmlspecialchars($sp['content'] ?? '') ?>" <?= $curPresetId === intval($sp['id']) ? 'selected' : '' ?>><?= htmlspecialchars($sp['name']) ?><?= $sp['company_name'] !== '' ? '（' . htmlspecialchars($sp['company_name']) . '）' : '' ?></option>
                     <?php endforeach; ?>
                 </select>
                 <?php else: ?>
-                <small style="color:var(--gray-500);display:block;margin-bottom:6px;">暂无签章预设（管理员可在「销售合同 → 乙方签章预设」维护）</small>
+                <small style="color:var(--gray-500);display:block;margin-bottom:6px;">暂无乙方主体预设（管理员可在「销售合同 → 乙方主体预设」维护）</small>
                 <?php endif; ?>
                 <textarea name="party_b_sign" id="partyBSign" class="form-control" rows="4"><?= htmlspecialchars($vd('party_b_sign', $defaultPreset)) ?></textarea>
             </div>
@@ -488,10 +603,10 @@ require_once __DIR__ . '/../../includes/header.php';
                 <label class="form-label">定金金额(¥)</label>
                 <input type="number" step="0.01" name="deposit_amount" id="depositAmount" class="form-control" value="<?= htmlspecialchars($v('deposit_amount', 0)) ?>" oninput="renderTerms()">
             </div>
-            <div class="form-group" id="prepRow" style="display:none;">
-                <label class="form-label">备货周期（工作日）</label>
-                <input type="number" name="prep_days" id="prepDays" class="form-control" value="<?= htmlspecialchars($v('prep_days', 7)) ?>" oninput="renderTerms()">
-            </div>
+            <?php // 「备货周期」输入框已移到下方「交货与验收 → 价格说明」之后并常驻显示。
+                  // 原因：合同正文第一条「本合同设备备货周期为 {prep_days} 个工作日」是模板固定文案，
+                  //       与付款方式无关。原先挂在这里、按付款方式的「需要的参数-备货周期」显隐，
+                  //       付款方式没勾时框就藏起来了，那个数字改不了、打印出来永远是默认的 7 ?>
             <div class="form-group">
                 <label class="form-label">尾款(¥)</label>
                 <div class="form-control" style="background:var(--gray-100);" id="balanceText">0.00</div>
@@ -512,7 +627,22 @@ require_once __DIR__ . '/../../includes/header.php';
         <div class="form-row">
             <div class="form-group">
                 <label class="form-label">价格说明</label>
-                <input type="text" name="tax_note" class="form-control" value="<?= htmlspecialchars($vd('tax_note')) ?>" placeholder="如：不含税不含运费">
+                <?php // Q7：切换来源报价单时会按税率自动改写这一格（见 onQuoteChange），
+                      // 但用户手工改过之后不再自动覆盖，所以这里记一个「已手改」标记 ?>
+                <input type="text" name="tax_note" id="taxNote" class="form-control" value="<?= htmlspecialchars($vd('tax_note')) ?>" placeholder="如：不含税不含运费" oninput="taxNoteEdited = true">
+                <small style="color:var(--gray-500);">随来源报价单的税率自动带出，可手工修改</small>
+            </div>
+            <?php // 备货周期（2026-10-26 从「付款方式」区块移到这里，并改为常驻显示）：
+                  // 合同正文第一条固定写着「本合同设备备货周期为 {prep_days} 个工作日」，
+                  // 它跟付款方式无关，所以这个框必须始终能改，不能藏在某个付款方式的参数开关后面。
+                  // ⚠️ 全页只能有这一个 name="prep_days" 的输入框，别在别处再放一个（会互相覆盖）。
+                  // oninput 触发 renderTerms()：付款条款模板里也可能用到 {prep_days}，改了要跟着重算 ?>
+            <div class="form-group">
+                <label class="form-label">备货周期（工作日）</label>
+                <input type="number" min="0" step="1" name="prep_days" id="prepDays" class="form-control" value="<?= htmlspecialchars($v('prep_days', 7)) ?>" oninput="renderTerms()">
+                <?php // 提示里不写死具体数字：那是 PHP 渲染的静态值，用户改了输入框后它不会变，
+                      // 留着反而显示成旧值、误导 ?>
+                <small style="color:var(--gray-500);">合同正文第一条「本合同设备备货周期为 X 个工作日」取这个值；付款条款模板中也可引用</small>
             </div>
             <div class="form-group">
                 <label class="form-label">收货地点</label>
@@ -551,11 +681,25 @@ require_once __DIR__ . '/../../includes/header.php';
 
     <div class="card"><div class="card-header"><strong>其他</strong></div><div class="card-body">
         <div class="form-group">
-            <label class="form-label">盖章扫描件（选传）</label>
-            <input type="file" name="attachment" class="form-control" accept=".jpg,.jpeg,.png,.gif,.webp,.bmp,.pdf,.doc,.docx">
-            <?php if (!empty($contract['attachment'])): ?>
-            <small>当前：<a href="../../<?= htmlspecialchars($contract['attachment']) ?>" target="_blank">查看已上传附件</a></small>
+            <label class="form-label">盖章扫描件（选传，可多个）</label>
+            <input type="file" name="attachment[]" multiple class="form-control" accept=".jpg,.jpeg,.png,.gif,.webp,.bmp,.pdf,.doc,.docx">
+            <?php $attList = contract_attachments($contract['attachment'] ?? ''); if ($attList): ?>
+            <div style="margin-top:6px;font-size:13px;">
+                <?php foreach ($attList as $ai => $af): ?>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">
+                    <i class="fa-solid fa-paperclip" style="color:var(--gray-400);font-size:12px;"></i>
+                    <a href="../../<?= htmlspecialchars($af['path']) ?>" target="_blank"><?= htmlspecialchars($af['name'] !== '' ? $af['name'] : basename($af['path'])) ?></a>
+                    <?php if (!empty($af['time'])): ?><small style="color:var(--gray-400);"><?= htmlspecialchars($af['time']) ?></small><?php endif; ?>
+                    <?php if (!$contractLocked): ?>
+                    <?php // 删除按钮不能用嵌套 <form>（HTML 禁止表单嵌套：内层 </form> 会把主表单截断，
+                          // 保存按钮掉到表单外 → 第二次编辑时点保存没反应）。改为 JS 提交主表单外的专用隐藏表单 ?>
+                    <button type="button" class="btn btn-sm btn-outline" style="padding:0 6px;color:var(--danger);border:none;" onclick="delAttachment(<?=$ai?>)" title="删除该附件">&times;</button>
+                    <?php endif; ?>
+                </div>
+                <?php endforeach; ?>
+            </div>
             <?php endif; ?>
+            <small style="color:var(--gray-500);">支持 jpg/png/pdf/doc 等格式（单个最大 20MB）；可一次选多个文件、多次上传自动追加，不会覆盖已有附件</small>
         </div>
         <div class="form-group">
             <label class="form-label">备注</label>
@@ -572,6 +716,18 @@ require_once __DIR__ . '/../../includes/header.php';
         <a href="contract.php" class="btn btn-outline">取消</a>
     </div>
 </form>
+<?php if (!empty($attList) && !$contractLocked): ?>
+<?php // 附件删除专用表单：必须在主表单外（嵌套 form 会截断主表单） ?>
+<form method="post" id="delAttachForm" style="display:none;"><?= csrf_field() ?><input type="hidden" name="action" value="del_attachment"><input type="hidden" name="file_idx" value=""><input type="hidden" name="id" value="<?= intval($id) ?>"></form>
+<script>
+function delAttachment(idx) {
+    if (!confirm('确定删除该附件吗？')) return;
+    var f = document.getElementById('delAttachForm');
+    f.file_idx.value = idx;
+    f.submit();
+}
+</script>
+<?php endif; ?>
 
 <?php if ($contractLocked): ?>
 <script>
@@ -611,8 +767,11 @@ function money(n) { return (Math.round(Number(n) * 100) / 100).toFixed(2); }
 function renderTerms(force) {
     var code = document.getElementById('paymentType').value;
     var t = payTypes[code];
+    // 定金仍按付款方式的「需要的参数-定金金额」显隐
     document.getElementById('depositRow').style.display = (t && t.need_deposit) ? '' : 'none';
-    document.getElementById('prepRow').style.display = (t && t.need_days) ? '' : 'none';
+    // ⚠️ 备货周期【不再】按 need_days 显隐：输入框已移到「交货与验收」常驻显示。
+    //    合同正文第一条固定引用 {prep_days}，藏起来用户就改不了，打印出来永远是默认值 7。
+    //    （原 prepRow 元素已不存在，这里若再去取会 null 报错）
 
     var total = parseFloat(document.getElementById('totalAmount').value) || 0;
     var deposit = parseFloat(document.getElementById('depositAmount').value) || 0;
@@ -635,6 +794,10 @@ function renderTerms(force) {
     termsEdited = false;
 }
 
+// Q7：「价格说明」是否已由用户手工填写。已填/已改过就不再随报价单自动覆盖，
+// 否则切换一下报价单就会把人工填的条款冲掉
+var taxNoteEdited = <?= ($contract && trim((string)($contract['tax_note'] ?? '')) !== '') ? 'true' : 'false' ?>;
+
 function onQuoteChange() {
     var qid = document.getElementById('quoteId').value;
     if (!qid) return;
@@ -653,16 +816,31 @@ function onQuoteChange() {
               name:    (d.customer_name === '-') ? '' : d.customer_name,
               address: d.customer_address || '',
               contact: d.customer_contact || '',
-              phone:   d.customer_phone || ''
+              phone:   d.customer_phone || '',
+              type:    d.customer_type || 'company',
+              company: d.customer_company || ''
           };
+          // 换了报价单=换了客户：旧合同的签约主体名不再适用，清掉回显值按新客户类型重选
+          var paSel = document.getElementById('partyANameSelect');
+          if (paSel) paSel.setAttribute('data-saved', '');
+          rebuildPartyANameSelect(); // 重建甲方签约主体选项并按类型重选默认
           fillPartyBlocks();
           fillDeliveryDefaults();
+          // 价格说明：按新报价单的税率自动带出，措辞与后端 $defaults['tax_note'] 保持一致。
+          // 用户手改过就不动，避免切换报价单时把人工填的内容冲掉
+          if (!taxNoteEdited) {
+              var tn = document.getElementById('taxNote');
+              if (tn) {
+                  var r = parseFloat(d.tax_rate) || 0;
+                  tn.value = r > 0 ? ('含' + (Math.round(r * 100) / 100) + '%增值税，不含运费') : '不含税不含运费';
+              }
+          }
           renderTerms(true);
       })
       .catch(function(e){ alert('请求失败：' + e.message); });
 }
 
-// ===== 乙方签章预设：选中后整块填进「签章 · 乙方」，填完仍可手工改 =====
+// ===== 乙方主体预设：选中后整块填进「签章 · 乙方」，填完仍可手工改 =====
 function onSignPresetChange() {
     var sel = document.getElementById('signPresetSelect');
     if (!sel) return;
@@ -676,6 +854,7 @@ function onSignPresetChange() {
     }
     box.value = content;
     sel.value = '';   // 复位成「— 选择签章预设 —」，方便下次再选
+    applyPartyBDynLines('both');  // 预设里写死的电话/日期行自动对齐所选业务员与签约日期（2026-11-13）
 }
 
 // ===== 交货与验收：收货地点 / 接货经办人 / 接货电话 默认取客户资料 =====
@@ -693,7 +872,8 @@ var deliveryAuto = { deliveryPlace: false, receiverName: false, receiverPhone: f
 function fillDeliveryDefaults() {
     var map = {
         'deliveryPlace': custInfo.address || '',
-        'receiverName':  custInfo.name || '',
+        // 经办人是「人」：企业客户的 name 可能是个人名、company 是公司名，取联系人优先才合理（2026-11-13）
+        'receiverName':  custInfo.contact || custInfo.name || '',
         'receiverPhone': custInfo.phone || ''
     };
     Object.keys(map).forEach(function (id) {
@@ -708,6 +888,9 @@ renderTerms(<?= $contract ? 'false' : 'true' ?>);
 // ===== 合同双方信息：默认值联动 =====
 var custInfo = <?= json_encode($custInfo, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
 var companyInfo = <?= json_encode(['name'=>$companyName, 'address'=>$companyAddress, 'phone'=>$salesPhone], JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
+// 业务员电话映射 + 当前业务员（锁定场景下拉不存在，用 EMP_VALUE 兜底）
+var EMP_PHONE = <?= json_encode($empPhoneMap, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
+var EMP_VALUE = <?= intval($employeeValue) ?>;
 
 // ===== 采购描述：采购{首项商品}等 N 项（详见附件报价单），合同总金额为人民币 X 元，人民币大写：X =====
 // 金额取「合同总金额」输入框的当前值（即本合同实际金额），改金额描述跟着变
@@ -764,19 +947,114 @@ function buildLines(pairs, title) {
 
 function fillPartyBlocks() {
     var signDate = document.getElementById('signDate').value || '';
-    if (!partyEdited.a_info) document.getElementById('partyAInfo').value = buildLines([['甲方', custInfo.name], ['地址', custInfo.address], ['联系人', custInfo.contact], ['电话', custInfo.phone]]);
+    if (!partyEdited.a_info) document.getElementById('partyAInfo').value = buildLines([['甲方', partyANameValue() || custInfo.name], ['地址', custInfo.address], ['联系人', custInfo.contact], ['电话', custInfo.phone]]);
     if (!partyEdited.b_info) document.getElementById('partyBInfo').value = buildLines([['乙方', companyInfo.name], ['地址', companyInfo.address], ['电话', companyInfo.phone]]);
     // 签章块首行放标题，模板里不再重复写（否则打印出来两行标题）
     if (!partyEdited.a_sign) document.getElementById('partyASign').value = buildLines([['地址', custInfo.address], ['联系人', custInfo.contact], ['联系电话', custInfo.phone], ['签约日期', signDate]], '甲方（签章）：');
     // 乙方的账号/开户行不再单独存字段，由「签章预设」下拉整体带进文本框（有默认预设时 PHP 已填好，不会走到这）
-    if (!partyEdited.b_sign) document.getElementById('partyBSign').value = buildLines([['联系电话', companyInfo.phone], ['签约日期', signDate]], '乙方（签章）：');
+    if (!partyEdited.b_sign) document.getElementById('partyBSign').value = buildLines([['联系电话', currentEmpPhone() || companyInfo.phone], ['签约日期', signDate]], '乙方（签章）：');
 }
+
+// ===== 乙方签章动态行（2026-11-13）：联系电话=所选业务员、签约日期=签约日期字段 =====
+// 行级强制替换（同甲方首行替换模式）：预设里写死的电话/日期从此自动对齐，账号/开户行等其余行不动。
+// 业务员资料没填电话时不替换也不追加，保留预设原值
+function currentEmpPhone() {
+    var sel = document.getElementById('employeeId');
+    var id = (sel && parseInt(sel.value, 10)) ? parseInt(sel.value, 10) : EMP_VALUE;
+    return EMP_PHONE[id] || '';
+}
+function applyPartyBDynLines(which) {
+    var el = document.getElementById('partyBSign');
+    if (!el) return;
+    var lines = el.value.split('\n');
+    var wantPhone = (which === 'both' || which === 'phone');
+    var wantDate  = (which === 'both' || which === 'date');
+    var phone = currentEmpPhone();
+    var sd = document.getElementById('signDate');
+    var dateVal = sd ? (sd.value || '') : '';
+    var hasPhone = false, hasDate = false;
+    for (var i = 0; i < lines.length; i++) {
+        if (wantPhone && !hasPhone && /^联系电话[：:]/.test(lines[i])) {
+            if (phone) lines[i] = '联系电话：' + phone;   // 电话空则保留原行
+            hasPhone = true;
+        } else if (wantDate && !hasDate && /^签约日期[：:]/.test(lines[i])) {
+            if (dateVal) lines[i] = '签约日期：' + dateVal;
+            hasDate = true;
+        }
+    }
+    // 预设里没写这两行就补到末尾（电话在前、日期在后）
+    if (wantPhone && !hasPhone && phone) lines.push('联系电话：' + phone);
+    if (wantDate && !hasDate && dateVal) lines.push('签约日期：' + dateVal);
+    el.value = lines.join('\n');
+}
+function onEmployeeChange() { applyPartyBDynLines('phone'); }   // 换业务员 → 电话行跟着换
+function onSignDateChange() {
+    fillPartyBlocks();            // 未手改的签章块整块重算（含新日期）
+    applyPartyBDynLines('date');  // 手改过/预设带入的只强替日期行，其余不动
+}
+
+// ===== 甲方签约主体（2026-11-13）=====
+// 客户资料 type=company 且填了公司名称 → 默认用公司名称签约；个人客户只有客户名称一项。
+// 选择只影响「顶部甲方信息」的首行「甲方：xxx」，随单存 party_a_name（查看/列表/正文同源）。
+function escHtmlPartyA(s) {
+    return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function rebuildPartyANameSelect() {
+    var sel = document.getElementById('partyANameSelect');
+    if (!sel) return;
+    var saved = sel.getAttribute('data-saved') || '';
+    var html = '';
+    // 编辑老合同：已存的主体名两个选项都不匹配（手工填过别的名字）时保留为「当前合同」，避免回显丢值
+    if (saved && saved !== custInfo.name && saved !== custInfo.company) {
+        html += '<option value="' + escHtmlPartyA(saved) + '">当前合同：' + escHtmlPartyA(saved) + '</option>';
+    }
+    if (custInfo.name)    html += '<option value="' + escHtmlPartyA(custInfo.name) + '">客户名称：' + escHtmlPartyA(custInfo.name) + '</option>';
+    if (custInfo.company) html += '<option value="' + escHtmlPartyA(custInfo.company) + '">公司名称：' + escHtmlPartyA(custInfo.company) + '</option>';
+    sel.innerHTML = html;
+    // 默认值优先级（2026-11-13）：
+    // ① 合同已存的主体名（能匹配选项就用它）→ ② 编辑老合同且甲方文本已有定制（party_a_name 为空，
+    //   正文写的是客户名称）→ 保持客户名称，不能自作主张换成公司名，否则正文与显示层不一致
+    // → ③ 全新场景按客户类型默认：企业用公司名称、个人用客户名称
+    var def;
+    if (saved) {
+        def = saved;
+    } else if (typeof partyEdited !== 'undefined' && partyEdited.a_info) {
+        def = custInfo.name || '';
+    } else {
+        def = (custInfo.type === 'company' && custInfo.company) ? custInfo.company : (custInfo.name || '');
+    }
+    sel.value = def;
+    if (sel.selectedIndex < 0 && sel.options.length) sel.selectedIndex = 0;
+}
+function partyANameValue() {
+    var sel = document.getElementById('partyANameSelect');
+    return sel && sel.value ? sel.value : '';
+}
+function onPartyANameChange() {
+    // 方案 A（2026-11-13）：不管手改保护，只强制替换「甲方：」首行——
+    // 用户明确点了下拉 = 意图明确，首行必须跟随；地址/联系人/电话等其余行一律不动。
+    // partyEdited 区分不了「手改」和「上次保存时自动写入的文本」，放开整块重算会冲掉手改内容。
+    var el = document.getElementById('partyAInfo');
+    var name = partyANameValue() || custInfo.name || '';
+    if (!el) return;
+    var lines = el.value.split('\n');
+    var replaced = false;
+    for (var i = 0; i < lines.length; i++) {
+        if (/^\s*甲方[：:]/.test(lines[i])) { lines[i] = '甲方：' + name; replaced = true; break; }
+    }
+    if (!replaced) lines.unshift('甲方：' + name);  // 文本里没有甲方行（被改过格式）就插到最上面
+    el.value = lines.join('\n');
+    partyEdited.a_info = true;  // 下拉改过的文本视同已定制，后续客户/日期联动不再整块覆盖
+}
+rebuildPartyANameSelect();
+fillPartyBlocks(); // 下拉默认选中的主体可能与客户名称不同（企业客户），按选中值重算一次
+applyPartyBDynLines('both'); // 初始对齐：预设/默认文本里的电话、日期行跟随所选业务员与签约日期（2026-11-13）
 
 // 签约日期变化就重算签章块（手工改过的不覆盖）。bankAccount/bankName 输入框已删除，别再往列表里加，否则 null.addEventListener 会打断整个脚本
 ['signDate'].forEach(function(id){
     var el = document.getElementById(id);
-    el.addEventListener('input', fillPartyBlocks);
-    el.addEventListener('change', fillPartyBlocks);
+    el.addEventListener('input', onSignDateChange);
+    el.addEventListener('change', onSignDateChange);
 });
 fillPartyBlocks();
 // 收货三件套初始补默认：PHP 端已按「为空就补」填过一次（转合同进来的场景）。

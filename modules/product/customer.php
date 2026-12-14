@@ -22,6 +22,12 @@ if (!$isAjax) {
 $where = '';
 $params = [];
 if ($search) { $where = "WHERE name LIKE ? OR phone LIKE ? OR contact LIKE ?"; $params = array_fill(0,3,"%$search%"); }
+// 归属校验（2026-11-25 堵旁路）：此前只要有 customer_view 就能查全部客户，
+// 绕过了 CRM 的归属隔离。现在与 CRM 同口径——未勾 crm_view_all 的只看归属自己的客户
+//（含公海客户 owner_id=0，交给 CRM 公海流程处理，这里不放行）
+if (!check_crm_all()) {
+    $where .= ($where === '' ? ' WHERE' : ' AND') . ' owner_id = ' . intval(get_user_id());
+}
 
 $perPage = ITEMS_PER_PAGE;
 $offset = ($page-1)*$perPage;

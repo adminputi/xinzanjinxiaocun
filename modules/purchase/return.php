@@ -67,7 +67,7 @@ $list = $pdo->query("SELECT pr.*, s.name as supplier_name, w.name as warehouse_n
 
 $suppliers = get_options('suppliers','id','name','status=1');
 $warehouses = get_options('warehouses','id','name','status=1');
-$products = $pdo->query("SELECT id,sku,name,purchase_price FROM products WHERE status=1")->fetchAll();
+$products = $pdo->query("SELECT id,sku,name,purchase_price FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 // POST保存/更新退货单
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {

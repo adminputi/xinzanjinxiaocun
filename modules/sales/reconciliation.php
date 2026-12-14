@@ -2,7 +2,6 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('sales_reconcile');
 $pdo = getDB();
-$isAdminRec = (get_user_role() === 'admin');
 $uid = get_user_id();
 
 $customerId = intval($_GET['customer_id'] ?? 0);
@@ -11,12 +10,13 @@ $dateTo = $_GET['date_to'] ?? date('Y-m-d');
 
 // 销售对账：以销售订单为核心，计算每个客户的订单总额、已收金额、应收余额
 // 出库和退货作为辅助数据单独查询，避免 LEFT JOIN 产生笛卡尔积
-// 非admin用户只看自己创建的单据
+// 数据范围（2026-11-25 统一）：勾了 sales_view_all 看全部；否则按客户归属过滤
 // 应收余额统一口径：订单总额 - 已收 + 期初应收 - 已确认退货（与首页看板、应收应付、账龄分析同源）
+$seeAllRec = check_sales_all();
 $summaries = get_ar_by_customer($customerId, [
     'date_from' => $dateFrom,
     'date_to'   => $dateTo,
-    'user_id'   => $isAdminRec ? 0 : $uid,
+    'owner_user_id' => $seeAllRec ? 0 : $uid,
 ]);
 
 // 出库和退货数据单独查询（避免 LEFT JOIN 笛卡尔积）
@@ -25,17 +25,17 @@ if ($summaries) {
     $ids = array_column($summaries, 'id');
     $idsStr = implode(',', array_map('intval', $ids));
     if ($idsStr) {
-        $outstockStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as outstock_total FROM sales_outstocks WHERE customer_id IN ($idsStr) AND outstock_date BETWEEN ? AND ? AND status='confirmed'" . ($isAdminRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
+        $outstockStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as outstock_total FROM sales_outstocks WHERE customer_id IN ($idsStr) AND outstock_date BETWEEN ? AND ? AND status='confirmed'" . ($seeAllRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
         $outstockStmt->execute([$dateFrom, $dateTo]);
         foreach ($outstockStmt as $row) { $outstockData[$row['customer_id']] = $row['outstock_total']; }
 
-        $returnStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as return_total FROM sales_returns WHERE customer_id IN ($idsStr) AND return_date BETWEEN ? AND ? AND status='confirmed'" . ($isAdminRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
+        $returnStmt = $pdo->prepare("SELECT customer_id, COALESCE(SUM(total_amount),0) as return_total FROM sales_returns WHERE customer_id IN ($idsStr) AND return_date BETWEEN ? AND ? AND status='confirmed'" . ($seeAllRec ? '' : " AND user_id = $uid") . " GROUP BY customer_id");
         $returnStmt->execute([$dateFrom, $dateTo]);
         foreach ($returnStmt as $row) { $returnData[$row['customer_id']] = $row['return_total']; }
     }
 }
 
-$customers = $isAdminRec ? get_options('customers','id','name','status=1') : get_options('customers','id','name',[['status','=',1],['owner_id','=',get_user_id()]]);
+$customers = $seeAllRec ? get_options('customers','id','name','status=1') : get_options('customers','id','name',[['status','=',1],['owner_id','=',get_user_id()]]);
 $totalOrder = array_sum(array_column($summaries,'order_total'));
 $totalReceived = array_sum(array_column($summaries,'received'));
 $totalInitial = array_sum(array_column($summaries,'initial'));

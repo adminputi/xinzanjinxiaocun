@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('transfer_manage');
 $pdo = getDB();
+require_once __DIR__ . '/../../includes/migration.php';
+run_migrations();
 $page = max(1, intval($_GET['page'] ?? 1));
 $perPage = ITEMS_PER_PAGE; $offset = ($page-1)*$perPage;
 
@@ -53,7 +55,7 @@ $pages = ceil($total/$perPage);
 $list = $pdo->query("SELECT t.*, w1.name as from_name, w2.name as to_name FROM transfers t LEFT JOIN warehouses w1 ON t.from_warehouse_id=w1.id LEFT JOIN warehouses w2 ON t.to_warehouse_id=w2.id ORDER BY t.id DESC LIMIT $offset,$perPage")->fetchAll();
 
 $warehouses = get_options('warehouses','id','name','status=1');
-$products = $pdo->query("SELECT id,sku,name FROM products WHERE status=1")->fetchAll();
+$products = $pdo->query("SELECT id,sku,name FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 // 编辑时加载数据
 $editData = null;

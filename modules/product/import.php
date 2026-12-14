@@ -91,6 +91,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['file'])) {
         if ($type === 'product') {
             $cats = get_options('product_categories', 'name', 'id');
             $units = get_options('units', 'name', 'id');
+            // 导入的商品一律排到最后，接在现有最大排序号之后
+            $maxSort = intval($pdo->query("SELECT COALESCE(MAX(sort_order),0) FROM products")->fetchColumn());
             foreach ($data['rows'] as $row) {
                 $sku = trim($row[0] ?? '');
                 $name = trim($row[1] ?? '');
@@ -104,12 +106,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['file'])) {
                 $exist->execute([$sku]);
                 if ($exist->fetch()) { $skipped++; continue; }
 
-                $pdo->prepare("INSERT INTO products (sku,name,category_id,unit_id,spec,barcode,purchase_price,sale_price,min_stock,max_stock,remark,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)")
+                $pdo->prepare("INSERT INTO products (sku,name,category_id,unit_id,spec,barcode,purchase_price,sale_price,min_stock,max_stock,remark,status,sort_order,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)")
                     ->execute([$sku, $name, $catId, $unitId,
                         trim($row[4] ?? ''), trim($row[5] ?? ''),
                         floatval($row[6] ?? 0), floatval($row[7] ?? 0),
                         floatval($row[8] ?? 0), floatval($row[9] ?? 0),
-                        trim($row[10] ?? ''), date('Y-m-d H:i:s')]);
+                        trim($row[10] ?? ''), ++$maxSort, date('Y-m-d H:i:s')]);
                 $imported++;
             }
         } elseif ($type === 'customer') {

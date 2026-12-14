@@ -5,6 +5,7 @@
  */
 require_once __DIR__ . '/../../includes/api_init.php';
 require_once __DIR__ . '/../../includes/migration.php';
+require_once __DIR__ . '/../../includes/recycle_bin.php';
 
 $pdo = getDB();
 $action = $_GET['action'] ?? ($_POST['action'] ?? '');
@@ -19,6 +20,7 @@ header('Content-Type: application/json; charset=utf-8');
 // JSON 友好的 CSRF 验证（替代 csrf_verify()，失败返回 JSON 而非 HTML）
 function csrf_check() {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') return;
+    require_write_access();
     $token = $_POST['_csrf_token'] ?? '';
     if (!csrf_is_valid($token)) {
         csrf_regenerate();
@@ -38,10 +40,12 @@ function csrf_check() {
 
 // ========== 电话查重 ==========
 if ($action === 'check_phone') {
+    if (!check_permission('crm_customer_view')) json_response(false, '无权限查看客户');
     $phone = trim($_GET['phone'] ?? '');
     if (!$phone) json_response(false, '请输入电话');
-    $stmt = $pdo->prepare("SELECT c.id, c.name, u.real_name as owner_name FROM customers c LEFT JOIN users u ON c.owner_id=u.id WHERE c.phone=? AND c.status=1 LIMIT 5");
-    $stmt->execute([$phone]);
+    $scope = crm_scope_where(check_crm_all(), 'c');
+    $stmt = $pdo->prepare("SELECT c.id, c.name, u.real_name as owner_name FROM customers c LEFT JOIN users u ON c.owner_id=u.id WHERE c.phone=? AND c.status=1 {$scope['where']} LIMIT 5");
+    $stmt->execute(array_merge([$phone], $scope['params']));
     $dups = $stmt->fetchAll();
     json_response(true, '', $dups);
 }
@@ -56,6 +60,12 @@ if ($action === 'add_followup') {
     $result = $_POST['result'] ?? '待跟进';
     $nextFollow = normalize_datetime_input($_POST['next_follow_at'] ?? '');
     if ($nextFollow === false) json_response(false, '计划下次跟进时间格式不正确');
+    // 计划下次跟进不允许设在过去（2026-10-21 新增）：过去的时间点存进去，页面会永远判它
+    // 「已逾期」，且因为时间点已经过了，业务员没法靠补一次跟进把它变成「已跟进」之外的状态，
+    // 是纯粹的脏数据。留空则不受限制（表示暂不计划）
+    if ($nextFollow && strtotime($nextFollow) <= time()) {
+        json_response(false, '计划下次跟进时间不能早于当前时间');
+    }
     $userId = get_user_id();
     if (!$customerId) json_response(false, '缺少客户ID');
     if (!$content) json_response(false, '请填写跟进内容');
@@ -112,6 +122,13 @@ if ($action === 'update_followup') {
     $stmt->execute([$id]);
     $fw = $stmt->fetch();
     if (!$fw) json_response(false, '记录不存在');
+
+    // 同 add_followup：不允许把计划时间改成过去。但「只改内容/附件、计划时间原样带回来」
+    // 必须放行 —— 库里本来就有一大堆过去的计划时间（历史数据），否则这些记录永远改不了
+    if ($nextFollow && strtotime($nextFollow) <= time()
+        && $nextFollow !== substr((string)$fw['next_follow_at'], 0, 19)) {
+        json_response(false, '计划下次跟进时间不能早于当前时间');
+    }
 
     // 白名单校验：follow_type / result 是 ENUM，写入非法值会被截断，这里回退为原值
     $allowTypes = ['电话', '微信', '面谈', '拜访', '短信', '邮件', '其他'];
@@ -316,6 +333,8 @@ if ($action === 'link_order') {
 
 // ========== 搜索待关联订单 ==========
 if ($action === 'search_orders') {
+    // 只服务管理员的「关联订单」弹窗（link_order 也是 admin only），不能给普通用户拖全量订单
+    if (get_user_role() !== 'admin') json_response(false, '无权限，仅管理员可搜索待关联订单');
     $search = trim($_GET['search'] ?? '');
     $sql = "SELECT id,bill_no,order_date,total_amount,status FROM sales_orders WHERE 1=1";
     $params = [];
@@ -342,6 +361,11 @@ if ($action === 'get_customer') {
     $stmt->execute([$customerId]);
     $cust = $stmt->fetch();
     if (!$cust) json_response(false, '客户不存在');
+    if (!check_permission('crm_customer_view')) json_response(false, '无权限查看客户');
+    // 公海客户（owner_id=0）按详情页既有口径放开；其它客户必须本人归属或有 crm_view_all
+    if (intval($cust['owner_id'] ?? 0) !== 0 && !crm_customer_owner_ok($cust['owner_id'])) {
+        json_response(false, '无权限：只能查看自己归属的客户');
+    }
 
     // 跟进记录
     $followups = $pdo->prepare("SELECT f.*, u.real_name as user_name FROM customer_followups f LEFT JOIN users u ON f.user_id=u.id WHERE f.customer_id=? ORDER BY f.created_at DESC LIMIT 50");
@@ -363,7 +387,7 @@ if ($action === 'get_customer') {
     ]);
 }
 
-// ========== 删除跟进记录 ==========
+// ========== 删除跟进记录（入回收站）==========
 if ($action === 'delete_followup') {
     csrf_check();
     $id = intval($_POST['id'] ?? 0);
@@ -374,11 +398,23 @@ if ($action === 'delete_followup') {
     $fw = $f->fetch();
     if (!$fw) json_response(false, '记录不存在');
     if (!$isAdmin && intval($fw['user_id']) !== $userId) json_response(false, '无权限');
-    $pdo->prepare("DELETE FROM customer_followups WHERE id=?")->execute([$id]);
-    json_response(true, '已删除');
+
+    $entryId = 0;
+    $pdo->beginTransaction();
+    try {
+        $entryId = recycle_bin_capture_followup($pdo, $id, 'crm/ajax.php delete_followup');
+        $pdo->prepare("DELETE FROM customer_followups WHERE id=?")->execute([$id]);
+        add_log($userId, 'delete_to_recycle', 'customer_followup', "删除跟进到回收站: ID=$id, customer_id={$fw['customer_id']}");
+        $pdo->commit();
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        recycle_bin_rollback_capture($entryId);
+        json_response(false, '删除失败：' . $e->getMessage());
+    }
+    json_response(true, '已删除（可在回收站恢复）');
 }
 
-// ========== 批量删除客户 ==========
+// ========== 批量删除客户（入回收站）==========
 // 删除的是客户主数据。原先只认主数据的 customer_edit，与同页新增/编辑用的 crm_customer_edit
 // 不是一套，统一为「两者有其一即可」——既对齐语义，也不会让原本有权限的人突然删不动
 if ($action === 'batch_delete') {
@@ -386,10 +422,25 @@ if ($action === 'batch_delete') {
     if (!check_permission('crm_customer_edit') && !check_permission('customer_edit')) json_response(false, '无权限：仅管理员或被授权角色可删除客户');
     $ids = $_POST['ids'] ?? '';
     if (!$ids) json_response(false, '请选择客户');
-    $idArr = array_map('intval', explode(',', $ids));
-    $placeholders = implode(',', array_fill(0, count($idArr), '?'));
-    $pdo->prepare("DELETE FROM customers WHERE id IN ($placeholders)")->execute($idArr);
-    json_response(true, '已删除');
+    $idArr = array_values(array_unique(array_filter(array_map('intval', explode(',', $ids)))));
+    if (!$idArr) json_response(false, '请选择客户');
+
+    $entryIds = [];
+    $pdo->beginTransaction();
+    try {
+        foreach ($idArr as $cid) {
+            $entryIds[] = recycle_bin_capture_customer($pdo, $cid, 'crm/ajax.php batch_delete');
+            add_log(get_user_id(), 'delete_to_recycle', 'customer', "批量删除客户到回收站: ID=$cid");
+        }
+        $placeholders = implode(',', array_fill(0, count($idArr), '?'));
+        $pdo->prepare("DELETE FROM customers WHERE id IN ($placeholders)")->execute($idArr);
+        $pdo->commit();
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        foreach ($entryIds as $eid) recycle_bin_rollback_capture($eid);
+        json_response(false, '删除失败：' . $e->getMessage());
+    }
+    json_response(true, '已删除（可在回收站恢复）');
 }
 
 // ========== 某客户的全部跟进记录（客户列表里点击展开时才加载）==========
@@ -435,7 +486,7 @@ if ($action === 'customer_rows') {
 
     $userId  = get_user_id();
     $isAdmin = (get_user_role() === 'admin');
-    $q = crm_customer_query($pdo, $userId, $isAdmin, $_GET, $page, $perPage);
+    $q = crm_customer_query($pdo, $userId, check_crm_all(), $_GET, $page, $perPage);
 
     ob_start();
     // 第 5 个参数传搜索词：加载出来的第 2、3…页也要和首屏一样命中高亮、补显示命中字段
@@ -490,15 +541,49 @@ if ($action === 'set_flag') {
     json_response(true, "已{$label} {$allowed} 个客户{$tail}");
 }
 
-// ========== 批量删除跟进 ==========
+// ========== 批量删除跟进（入回收站 + 归属校验 + 日志）==========
+// 与单条 delete_followup 同口径：管理员直通；非管理员只能删自己写的跟进。
+// 不按客户归属过滤——客户转走后原作者仍应能处理自己的历史跟进。
 if ($action === 'batch_delete_followup') {
     csrf_check();
     $ids = $_POST['ids'] ?? '';
     if (!$ids) json_response(false, '请选择记录');
-    $idArr = array_map('intval', explode(',', $ids));
-    $placeholders = implode(',', array_fill(0, count($idArr), '?'));
-    $pdo->prepare("DELETE FROM customer_followups WHERE id IN ($placeholders)")->execute($idArr);
-    json_response(true, '已删除');
+    $idArr = array_values(array_unique(array_filter(array_map('intval', explode(',', $ids)))));
+    if (!$idArr) json_response(false, '请选择记录');
+
+    $isAdmin = (get_user_role() === 'admin');
+    $userId = get_user_id();
+    $allowed = [];
+    $denied = 0;
+    $ph = implode(',', array_fill(0, count($idArr), '?'));
+    $q = $pdo->prepare("SELECT id, user_id, customer_id FROM customer_followups WHERE id IN ($ph)");
+    $q->execute($idArr);
+    foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        if ($isAdmin || intval($row['user_id']) === $userId) {
+            $allowed[] = intval($row['id']);
+        } else {
+            $denied++;
+        }
+    }
+    if (!$allowed) json_response(false, '没有可删除的跟进记录（只能删除自己写的跟进）');
+
+    $entryIds = [];
+    $pdo->beginTransaction();
+    try {
+        foreach ($allowed as $fid) {
+            $entryIds[] = recycle_bin_capture_followup($pdo, $fid, 'crm/ajax.php batch_delete_followup');
+            add_log($userId, 'delete_to_recycle', 'customer_followup', "批量删除跟进到回收站: ID=$fid");
+        }
+        $ph2 = implode(',', array_fill(0, count($allowed), '?'));
+        $pdo->prepare("DELETE FROM customer_followups WHERE id IN ($ph2)")->execute($allowed);
+        $pdo->commit();
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        foreach ($entryIds as $eid) recycle_bin_rollback_capture($eid);
+        json_response(false, '删除失败：' . $e->getMessage());
+    }
+    $tail = $denied > 0 ? "，{$denied} 条因不属于你被跳过" : '';
+    json_response(true, '已删除 ' . count($allowed) . ' 条' . $tail . '（可在回收站恢复）');
 }
 
 // ========== 附件上传 ==========
@@ -517,8 +602,16 @@ if ($action === 'upload_attachment') {
 
 // ========== 获取单条跟进记录详情 ==========
 if ($action === 'get_followup_detail') {
+    if (!check_permission('crm_followup_view')) json_response(false, '无权限：没有「CRM跟进查看」权限');
     $id = intval($_GET['id'] ?? 0);
     if (!$id) json_response(false, '缺少ID');
+    if (get_user_role() !== 'admin') {
+        $st = $pdo->prepare("SELECT c.owner_id FROM customer_followups f LEFT JOIN customers c ON f.customer_id=c.id WHERE f.id=?");
+        $st->execute([$id]);
+        $owner = $st->fetchColumn();
+        if ($owner === false) json_response(false, '记录不存在');
+        if (intval($owner) !== intval(get_user_id())) json_response(false, '无权限：只能查看自己客户的跟进记录');
+    }
     $stmt = $pdo->prepare("SELECT f.*, c.name as customer_name, u.real_name as user_name, ue.real_name as updated_by_name
         FROM customer_followups f 
         LEFT JOIN customers c ON f.customer_id=c.id 
@@ -533,6 +626,8 @@ if ($action === 'get_followup_detail') {
 
 // ========== 获取业务经理列表 ==========
 if ($action === 'get_users') {
+    // 通讯录含手机号且当前无页面调用，收窄为管理员，避免任意登录用户拖取全量通讯录
+    if (get_user_role() !== 'admin') json_response(false, '无权限，仅管理员可获取业务经理列表');
     $users = $pdo->query("SELECT id, real_name as name, phone FROM users WHERE status=1 ORDER BY real_name")->fetchAll();
     json_response(true, '', $users);
 }

@@ -92,7 +92,7 @@ $received = floatval($order['received_amount']);
                 <?php foreach ($allocs as $a): ?>
                 <tr>
                     <td><?= htmlspecialchars($a['bill_no']) ?></td>
-                    <td><?= htmlspecialchars($a['receipt_date'] ?? '-') ?></td>
+                    <td><?= format_datetime_short($a['receipt_date']) ?: '-' ?></td>
                     <td><strong>¥<?= format_money($a['amount']) ?></strong></td>
                     <td><?= htmlspecialchars($a['alloc_remark'] ?? '') ?></td>
                     <td>

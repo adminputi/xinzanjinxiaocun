@@ -15,13 +15,6 @@ $stmt2 = $pdo->prepare("SELECT i.*, p.name as product_name, p.sku, p.spec FROM l
 $stmt2->execute([$id]);
 $items = $stmt2->fetchAll();
 
-// 含盘盈（加过库存）的单不允许撤回——成本无法精确还原，只能另开反向单
-$hasPlus = false;
-foreach ($items as $it) {
-    $actual = $it['actual_diff'] !== null ? floatval($it['actual_diff']) : floatval($it['quantity']);
-    if ($actual > 0.000001) { $hasPlus = true; break; }
-}
-
 // 处理操作（逻辑抽到 includes/functions.php，列表页与详情页共用同一份）
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
@@ -50,23 +43,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <a href="loss.php?edit=<?=$id?>" class="btn btn-outline"><i class="fa-solid fa-pen"></i> 编辑</a>
         <?php endif; ?>
         <?php if ($order['status'] === 'confirmed'): ?>
-        <?php if ($hasPlus): ?>
-        <span class="btn btn-warning" style="opacity:.5;cursor:not-allowed;" title="含盘盈（加库存），撤回后成本无法精确还原，请另开一张反向调整单"><i class="fa-solid fa-undo"></i> 不可撤回</span>
-        <?php else: ?>
-        <form method="post" style="display:inline" onsubmit="return confirm('撤回后库存将恢复，确定？')">
+        <form method="post" style="display:inline" onsubmit="return confirm('撤回后库存与成本将恢复，确定？')">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="withdraw">
             <button type="submit" class="btn btn-warning"><i class="fa-solid fa-undo"></i> 撤回</button>
         </form>
         <?php endif; ?>
-        <?php endif; ?>
         <a href="loss.php" class="btn btn-outline"><i class="fa-solid fa-arrow-left"></i> 返回</a>
     </div>
 </div>
 <?php if (isset($error)): ?><div class="alert alert-danger"><?= htmlspecialchars($error) ?></div><?php endif; ?>
-<?php if ($hasPlus && $order['status'] === 'confirmed'): ?>
-<div class="alert alert-info">本单含盘盈（增加库存），成本已按填写的单价加权，<strong>不允许撤回</strong>。如需冲回，请另开一张反向的库存调整单。</div>
-<?php endif; ?>
 
 <div class="card">
     <div class="card-header">

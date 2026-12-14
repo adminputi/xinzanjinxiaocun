@@ -10,6 +10,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     header('Content-Type: application/json; charset=utf-8');
     die(json_encode(['success' => false, 'message' => '非法请求']));
 }
+require_write_access();
 
 // JSON 友好的 CSRF 验证
 $token = $_POST['_csrf_token'] ?? '';

@@ -14,19 +14,26 @@ $q = trim($_GET['q'] ?? '');
 $limit = intval($_GET['limit'] ?? 30);
 $limit = max(5, min(50, $limit));
 
+$scope = ['where' => '', 'params' => []];
 if ($type === 'supplier') {
-    $table = 'suppliers';
+    if (!check_permission('purchase_order') && !check_permission('purchase_instock')
+        && !check_permission('purchase_return') && !check_permission('finance_payment')) {
+        json_response(false, '无权限：需要采购或付款相关权限');
+    }
+    $from = 'suppliers';
 } else {
-    $table = 'customers';
+    $from = 'customers c';
     $type = 'customer';
+    // 客户下拉只返回当前可见范围内的客户，避免任意登录用户拖全量通讯录
+    $scope = crm_scope_where(check_crm_all(), 'c');
 }
 
-$sql = "SELECT id, name, code, phone FROM $table WHERE status=1";
-$params = [];
+$sql = "SELECT id, name, code, phone FROM $from WHERE status=1{$scope['where']}";
+$params = $scope['params'];
 if ($q !== '') {
     $sql .= " AND (name LIKE ? OR code LIKE ? OR phone LIKE ?)";
     $like = '%' . $q . '%';
-    $params = [$like, $like, $like];
+    $params = array_merge($scope['params'], [$like, $like, $like]);
 }
 $sql .= " ORDER BY name LIMIT $limit";
 

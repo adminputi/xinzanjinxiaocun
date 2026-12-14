@@ -40,7 +40,8 @@ $receipts = $st->fetchAll();
 $st = $pdo->prepare("SELECT COALESCE(SUM(total_amount),0) FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled')");
 $st->execute([$id]);
 $totalOrderAmt = $st->fetchColumn();
-$st = $pdo->prepare("SELECT COALESCE(SUM(received_amount),0) FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled')");
+// 现金口径（2026-11-16）：扣掉返款折让——客户实际打了多少钱，折让是公司返还的部分不算回款
+$st = $pdo->prepare("SELECT COALESCE(SUM(" . sql_cash_received('a') . "),0) FROM sales_orders a WHERE a.customer_id=? AND a.status NOT IN('draft','cancelled')");
 $st->execute([$id]);
 $totalReceived = $st->fetchColumn();
 $st = $pdo->prepare("SELECT COALESCE(SUM(amount),0) FROM receipts WHERE customer_id=?");
@@ -51,16 +52,24 @@ $st->execute([$id]);
 $totalReturnAmt = $st->fetchColumn();
 $initialBalance = floatval($customer['initial_balance'] ?? 0);
 
-// 按月/季度/年统计
-$st = $pdo->prepare("SELECT DATE_FORMAT(order_date,'%Y-%m') as ym, COUNT(*) as cnt, COALESCE(SUM(total_amount),0) as amt, COALESCE(SUM(received_amount),0) as recv FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled') AND YEAR(order_date)=? GROUP BY DATE_FORMAT(order_date,'%Y-%m') ORDER BY ym");
+// 按月/季度/年统计（回款列 recv 用现金口径，扣掉返款折让，2026-11-16）
+// 折让列 reb 单独出来：回款率 =（现金 + 折让）/ 金额，折让让订单收清不拉低回款率（方案C）
+$cashRecv = sql_cash_received('a');
+$rebateTotal = sql_rebate_total('a');
+$st = $pdo->prepare("SELECT DATE_FORMAT(a.order_date,'%Y-%m') as ym, COUNT(*) as cnt, COALESCE(SUM(a.total_amount),0) as amt, COALESCE(SUM($cashRecv),0) as recv, COALESCE(SUM($rebateTotal),0) as reb FROM sales_orders a WHERE a.customer_id=? AND a.status NOT IN('draft','cancelled') AND YEAR(a.order_date)=? GROUP BY DATE_FORMAT(a.order_date,'%Y-%m') ORDER BY ym");
 $st->execute([$id, $year]);
 $monthlyStats = $st->fetchAll();
-$st = $pdo->prepare("SELECT CONCAT(YEAR(order_date),'Q',QUARTER(order_date)) as q, COUNT(*) as cnt, COALESCE(SUM(total_amount),0) as amt, COALESCE(SUM(received_amount),0) as recv FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled') AND YEAR(order_date)=? GROUP BY q ORDER BY q");
+$st = $pdo->prepare("SELECT CONCAT(YEAR(a.order_date),'Q',QUARTER(a.order_date)) as q, COUNT(*) as cnt, COALESCE(SUM(a.total_amount),0) as amt, COALESCE(SUM($cashRecv),0) as recv, COALESCE(SUM($rebateTotal),0) as reb FROM sales_orders a WHERE a.customer_id=? AND a.status NOT IN('draft','cancelled') AND YEAR(a.order_date)=? GROUP BY q ORDER BY q");
 $st->execute([$id, $year]);
 $quarterlyStats = $st->fetchAll();
-$st = $pdo->prepare("SELECT YEAR(order_date) as yr, COUNT(*) as cnt, COALESCE(SUM(total_amount),0) as amt, COALESCE(SUM(received_amount),0) as recv FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled') GROUP BY yr ORDER BY yr DESC");
+$st = $pdo->prepare("SELECT YEAR(a.order_date) as yr, COUNT(*) as cnt, COALESCE(SUM(a.total_amount),0) as amt, COALESCE(SUM($cashRecv),0) as recv, COALESCE(SUM($rebateTotal),0) as reb FROM sales_orders a WHERE a.customer_id=? AND a.status NOT IN('draft','cancelled') GROUP BY yr ORDER BY yr DESC");
 $st->execute([$id]);
 $yearlyStats = $st->fetchAll();
+
+// 客户累计折让（统计卡片用）
+$st = $pdo->prepare("SELECT COALESCE(SUM(" . sql_rebate_total('a') . "),0) FROM sales_orders a WHERE a.customer_id=? AND a.status NOT IN('draft','cancelled')");
+$st->execute([$id]);
+$totalRebate = floatval($st->fetchColumn());
 
 $statusLabels = ['draft'=>'草稿','confirmed'=>'已确认','shipped'=>'已发货','partial'=>'部分完成','completed'=>'已完成','cancelled'=>'已取消'];
 $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','partial'=>'warning','completed'=>'success','cancelled'=>'gray'];
@@ -88,11 +97,15 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
 </div>
 
 <!-- 财务统计卡片 -->
+<?php // 「订单已收」为现金口径（不含折让）；应收余额要把折让一起扣掉——折让让订单收清，不是欠款 ?>
 <div class="stats-grid mb-3">
     <div class="stat-card"><div class="stat-icon blue"><i class="fa-solid fa-file-invoice-dollar"></i></div><div class="stat-content"><div class="stat-label">订单总额+期初</div><div class="stat-value">¥<?=format_money($totalOrderAmt+$initialBalance)?></div></div></div>
-    <div class="stat-card"><div class="stat-icon green"><i class="fa-solid fa-check-circle"></i></div><div class="stat-content"><div class="stat-label">订单已收</div><div class="stat-value">¥<?=format_money($totalReceived)?></div></div></div>
+    <div class="stat-card"><div class="stat-icon green"><i class="fa-solid fa-check-circle"></i></div><div class="stat-content"><div class="stat-label">订单已收（现金）</div><div class="stat-value">¥<?=format_money($totalReceived)?></div></div></div>
+    <?php if ($totalRebate > 0.005): ?>
+    <div class="stat-card"><div class="stat-icon orange"><i class="fa-solid fa-gift"></i></div><div class="stat-content"><div class="stat-label">返款折让</div><div class="stat-value">¥<?=format_money($totalRebate)?></div></div></div>
+    <?php endif; ?>
     <div class="stat-card"><div class="stat-icon cyan"><i class="fa-solid fa-money-bill-wave"></i></div><div class="stat-content"><div class="stat-label">收款总额</div><div class="stat-value">¥<?=format_money($totalReceipt)?></div></div></div>
-    <div class="stat-card"><div class="stat-icon orange"><i class="fa-solid fa-balance-scale"></i></div><div class="stat-content"><div class="stat-label">应收余额</div><div class="stat-value">¥<?=format_money($totalOrderAmt + $initialBalance - $totalReceived - $totalReturnAmt)?></div></div></div>
+    <div class="stat-card"><div class="stat-icon orange"><i class="fa-solid fa-balance-scale"></i></div><div class="stat-content"><div class="stat-label">应收余额</div><div class="stat-value">¥<?=format_money($totalOrderAmt + $initialBalance - $totalReceived - $totalRebate - $totalReturnAmt)?></div></div></div>
     <div class="stat-card"><div class="stat-icon red"><i class="fa-solid fa-rotate-left"></i></div><div class="stat-content"><div class="stat-label">退货总额</div><div class="stat-value">¥<?=format_money($totalReturnAmt)?></div></div></div>
 </div>
 
@@ -105,12 +118,12 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
             <div>
                 <h4 style="margin:0 0 10px 0;font-size:14px;color:var(--gray-600);">月度统计</h4>
                 <div class="table-container"><table>
-                    <thead><tr><th>月份</th><th>订单数</th><th>金额</th><th>已收</th></tr></thead>
+                    <thead><tr><th>月份</th><th>订单数</th><th>金额</th><th>已收</th><th>折让</th></tr></thead>
                     <tbody>
                     <?php if($monthlyStats): foreach($monthlyStats as $m): ?>
-                    <tr><td><?=$m['ym']?></td><td><?=$m['cnt']?></td><td>¥<?=format_money($m['amt'])?></td><td>¥<?=format_money($m['recv'])?></td></tr>
+                    <tr><td><?=$m['ym']?></td><td><?=$m['cnt']?></td><td>¥<?=format_money($m['amt'])?></td><td>¥<?=format_money($m['recv'])?></td><td><?=floatval($m['reb'] ?? 0) > 0.005 ? '¥' . format_money($m['reb']) : '-'?></td></tr>
                     <?php endforeach; else: ?>
-                    <tr><td colspan="4" class="text-center text-muted">暂无数据</td></tr>
+                    <tr><td colspan="5" class="text-center text-muted">暂无数据</td></tr>
                     <?php endif; ?>
                     </tbody>
                 </table></div>
@@ -119,12 +132,12 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
             <div>
                 <h4 style="margin:0 0 10px 0;font-size:14px;color:var(--gray-600);">季度统计</h4>
                 <div class="table-container"><table>
-                    <thead><tr><th>季度</th><th>订单数</th><th>金额</th><th>已收</th></tr></thead>
+                    <thead><tr><th>季度</th><th>订单数</th><th>金额</th><th>已收</th><th>折让</th></tr></thead>
                     <tbody>
                     <?php if($quarterlyStats): foreach($quarterlyStats as $q): ?>
-                    <tr><td><?=$q['q']?></td><td><?=$q['cnt']?></td><td>¥<?=format_money($q['amt'])?></td><td>¥<?=format_money($q['recv'])?></td></tr>
+                    <tr><td><?=$q['q']?></td><td><?=$q['cnt']?></td><td>¥<?=format_money($q['amt'])?></td><td>¥<?=format_money($q['recv'])?></td><td><?=floatval($q['reb'] ?? 0) > 0.005 ? '¥' . format_money($q['reb']) : '-'?></td></tr>
                     <?php endforeach; else: ?>
-                    <tr><td colspan="4" class="text-center text-muted">暂无数据</td></tr>
+                    <tr><td colspan="5" class="text-center text-muted">暂无数据</td></tr>
                     <?php endif; ?>
                     </tbody>
                 </table></div>
@@ -133,12 +146,12 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
         <!-- 年度汇总 -->
         <h4 style="margin:16px 0 10px 0;font-size:14px;color:var(--gray-600);">年度统计（历年汇总）</h4>
         <div class="table-container"><table>
-            <thead><tr><th>年份</th><th>订单数</th><th>金额</th><th>已收</th><th>回款率</th></tr></thead>
+            <thead><tr><th>年份</th><th>订单数</th><th>金额</th><th>已收</th><th>折让</th><th>回款率</th></tr></thead>
             <tbody>
             <?php if($yearlyStats): foreach($yearlyStats as $y): ?>
-            <tr><td><strong><?=$y['yr']?></strong></td><td><?=$y['cnt']?></td><td>¥<?=format_money($y['amt'])?></td><td>¥<?=format_money($y['recv'])?></td><td><?=$y['amt']>0?round($y['recv']/$y['amt']*100,1).'%':'0%'?></td></tr>
+            <tr><td><strong><?=$y['yr']?></strong></td><td><?=$y['cnt']?></td><td>¥<?=format_money($y['amt'])?></td><td>¥<?=format_money($y['recv'])?></td><td><?=floatval($y['reb'] ?? 0) > 0.005 ? '¥' . format_money($y['reb']) : '-'?></td><td><?=pay_ratio($y['recv'], $y['reb'] ?? 0, $y['amt'])?>%</td></tr>
             <?php endforeach; else: ?>
-            <tr><td colspan="5" class="text-center text-muted">暂无数据</td></tr>
+            <tr><td colspan="6" class="text-center text-muted">暂无数据</td></tr>
             <?php endif; ?>
             </tbody>
         </table></div>
@@ -150,9 +163,10 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
     <div class="card-header"><h3 class="card-title"><i class="fa-solid fa-list"></i> 历史订单 (<?=$totalOrders?>)</h3></div>
     <div class="card-body" style="padding:0;">
         <div class="table-container"><table>
-            <thead><tr><th>单号</th><th>日期</th><th>金额</th><th>已收</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>单号</th><th>日期</th><th>金额</th><th>已收（含折让）</th><th>状态</th><th>操作</th></tr></thead>
             <tbody>
             <?php if($orders): foreach($orders as $o): ?>
+            <?php // 订单级「已收」是核销口径（含返款折让）——订单付清就是付清；现金多少看上方统计卡片 ?>
             <tr>
                 <td><strong><?=$o['bill_no']?></strong></td>
                 <td><?=$o['order_date']?></td>
@@ -228,7 +242,7 @@ $statusBadge = ['draft'=>'warning','confirmed'=>'info','shipped'=>'primary','par
                 <td><strong><?=$rec['bill_no']?></strong></td>
                 <td style="color:var(--success)">¥<?=format_money($rec['amount'])?></td>
                 <td><?=['cash'=>'现金','bank'=>'银行','wechat'=>'微信','alipay'=>'支付宝','other'=>'其他'][$rec['pay_method']]??$rec['pay_method']?></td>
-                <td><?=$rec['receipt_date']?></td>
+                <td><?=format_datetime_short($rec['receipt_date'])?></td>
                 <td><?=$rec['related_bill_no']?:'-'?></td>
             </tr>
             <?php endforeach; else: ?>

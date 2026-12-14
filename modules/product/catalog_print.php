@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../../includes/header.php';
 require_permission('product_view');
 $pdo = getDB();
+require_once __DIR__ . '/../../includes/migration.php';
+run_migrations();
 
 // 查询商品（含图片和描述）：跟随从列表页传来的筛选条件，没传条件时导出全部启用商品
 $filter = build_product_filter();
@@ -9,7 +11,7 @@ $stmt = $pdo->prepare("SELECT p.*, c.name as category_name, u.name as unit_name
     FROM products p
     LEFT JOIN product_categories c ON p.category_id=c.id
     LEFT JOIN units u ON p.unit_id=u.id
-    WHERE p.status=1" . $filter['cond'] . " ORDER BY p.id");
+    WHERE p.status=1" . $filter['cond'] . " ORDER BY p.sort_order, p.id");
 $stmt->execute($filter['params']);
 $products = $stmt->fetchAll();
 
@@ -24,51 +26,16 @@ if ($filter['category_id'] > 0) {
 }
 $hasFilter = !empty($filterDesc);
 
-// 确保打印模板表存在
-ensure_print_templates_table($pdo);
+// 默认模板自愈（2026-11-12 收编）：确保「产品目录」模板存在，不再在本页内联维护默认内容
+ensure_default_print_templates($pdo);
 
-// 从数据库加载"产品目录"模板，首次访问时自动初始化
+// 从数据库加载"产品目录"模板
 $catalogTplName = '产品目录（含图片+描述）';
 $tplStmt = $pdo->prepare("SELECT * FROM print_templates WHERE name=? LIMIT 1");
 $tplStmt->execute([$catalogTplName]);
 $tpl = $tplStmt->fetch();
-if (!$tpl) {
-    // 首次访问，自动创建默认模板
-    $defaultCatalogTpl = '<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">'
-    . '<div style="background:#2c3e50;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;border-radius:4px 4px 0 0;">'
-    . '<h1 style="margin:0;font-size:28px;font-weight:bold;letter-spacing:4px;">产品目录</h1>'
-    . '<div style="text-align:right;line-height:1.7;">'
-    . '<div style="font-size:18px;font-weight:bold;">{company_name}</div>'
-    . '<div style="font-size:13px;opacity:0.9;">{company_address}</div>'
-    . '</div></div>'
-    . '<div style="padding:10px 0 4px 0;font-size:14px;line-height:1.9;">'
-    . '<div style="display:flex;flex-wrap:wrap;gap:20px;">'
-    . '<span><strong>日期：</strong>{print_date}</span>'
-    . '<span><strong>电话：</strong>{company_phone}</span>'
-    . '</div></div>'
-    . '<table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #2c3e50;table-layout:fixed;">'
-    . '<thead><tr style="background:#2c3e50;color:#fff;font-size:13px;font-weight:bold;">'
-    . '<th style="width:55px;">编码</th>'
-    . '<th style="width:180px;">产品图片</th>'
-    . '<th style="width:75px;">产品名称</th>'
-    . '<th style="width:50%;">描述</th>'
-    . '</tr></thead>'
-    . '<tbody>{items}</tbody>'
-    . '</table>'
-    . '<div style="padding:14px 16px;font-size:13px;line-height:1.9;background:#f8f9fa;border:1px solid #2c3e50;border-top:1px dashed #2c3e50;margin-top:0;">'
-    . '<strong>备注：</strong><br>{remark}'
-    . '</div>'
-    . '</div>';
-    try {
-        $pdo->prepare("INSERT INTO print_templates (name,type,content,is_default) VALUES (?,?,?,1)")
-            ->execute([$catalogTplName, 'product_catalog', $defaultCatalogTpl]);
-    } catch (Exception $e) {
-        error_log('print_templates catalog init failed: ' . $e->getMessage());
-    }
-    $tplContent = $defaultCatalogTpl;
-} else {
-    $tplContent = $tpl['content'];
-}
+// 理论上 ensure 已保证存在；兜底用默认内容，避免插入异常时页面空白
+$tplContent = $tpl ? $tpl['content'] : default_print_template_html('product_catalog');
 
 // 公司信息
 $companyName   = $pdo->query("SELECT setting_value FROM system_settings WHERE setting_key='company_name'")->fetchColumn() ?: SITE_NAME;

@@ -28,124 +28,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-$templates = $pdo->query("SELECT * FROM print_templates ORDER BY type, is_default DESC")->fetchAll();
 $typeLabels = ['sales_order'=>'销售单','sales_outstock'=>'销售出库单','purchase_order'=>'采购单','purchase_instock'=>'采购入库单','quote'=>'报价方案单','product_catalog'=>'产品目录','sales_contract'=>'销售合同'];
 
-// 自动初始化"产品项目方案单"模板（首次访问时插入，已存在则跳过）
-$quoteTplName = '产品项目方案单（含图片+描述）';
-$existQuote = $pdo->prepare("SELECT COUNT(*) FROM print_templates WHERE name=?");
-$existQuote->execute([$quoteTplName]);
-if ($existQuote->fetchColumn() == 0) {
-    $quoteTplContent = '<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">'
-    // 顶部黑底标题区
-    . '<div style="background:#000;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;border-radius:4px 4px 0 0;">'
-    . '<h1 style="margin:0;font-size:28px;font-weight:bold;letter-spacing:4px;">产品项目方案单</h1>'
-    . '<div style="text-align:right;line-height:1.7;">'
-    . '<div style="font-size:18px;font-weight:bold;">{company_name}</div>'
-    . '<div style="font-size:13px;opacity:0.9;">{company_address}</div>'
-    . '</div></div>'
-    // TO 客户区
-    . '<div style="padding:10px 0 4px 0;font-size:14px;line-height:1.9;">'
-    . '<div><strong>TO：</strong>{customer_name}</div>'
-    . '<div style="display:flex;flex-wrap:wrap;gap:20px;">'
-    . '<span><strong>报价日期：</strong>{bill_date}</span>'
-    . '<span><strong>电话：</strong>{customer_phone}</span>'
-    . '<span><strong>联系人：</strong>{customer_contact}</span>'
-    . '</div></div>'
-    // 致谢语
-    . '<div style="background:#ffc000;padding:8px 16px;font-weight:bold;margin:8px 0 0 0;font-size:14px;border:1px solid #000;border-bottom:none;">感谢您对本公司的支持与信赖，贵公司所需产品报价如下：</div>'
-    // 商品表
-    . '<table border="1" cellspacing="0" cellpadding="5" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #000;table-layout:fixed;">'
-    . '<thead><tr style="background:#1e6bb8;color:#fff;font-size:14px;font-weight:bold;">'
-    . '<th style="width:55px;">编码</th>'
-    . '<th style="width:100px;">产品图片</th>'
-    . '<th style="width:75px;">产品名称</th>'
-    . '<th>描述</th>'
-    . '<th style="width:75px;">价格</th>'
-    . '<th style="width:50px;">数量</th>'
-    . '<th style="width:80px;">金额</th>'
-    . '</tr></thead>'
-    . '<tbody>{items}</tbody>'
-    . '</table>'
-    // 合计区
-    . '<div style="background:#ffc000;padding:10px 16px;display:flex;justify-content:space-between;font-weight:bold;font-size:14px;border:1px solid #000;border-top:none;">'
-    . '<span>小写合计（人民币）：{total_amount}</span>'
-    . '<span>大写合计（人民币）：{total_amount_cn}</span>'
-    . '</div>'
-    // 备注条款
-    . '<div style="background:#ffc000;padding:10px 16px;font-size:13px;line-height:1.9;border:1px solid #000;border-top:1px dashed #000;">'
-    . '<strong>备注：</strong><br>{remark}'
-    . '</div>'
-    . '</div>';
-    try {
-        $pdo->prepare("INSERT INTO print_templates (name,type,content,is_default) VALUES (?,?,?,0)")
-            ->execute([$quoteTplName, 'quote', $quoteTplContent]);
-    } catch (Exception $e) {
-        error_log('print_templates quote init failed: ' . $e->getMessage());
-    }
-    $templates = $pdo->query("SELECT * FROM print_templates ORDER BY type, is_default DESC")->fetchAll();
-}
-
-// 自动初始化"产品销售合同"模板（首次访问时插入，已存在则跳过）
-// 条款结构参照造雪机供货合同样板：六条式（采购清单/付款/验收/保修/争议/其他）+ 报价明细作附件
-$contractTplName = '产品销售合同（标准版）';
-$existContract = $pdo->prepare("SELECT COUNT(*) FROM print_templates WHERE name=?");
-$existContract->execute([$contractTplName]);
-if ($existContract->fetchColumn() == 0) {
-    $contractTplContent = '<div style="font-family:SimSun,Arial;padding:10px;max-width:900px;margin:0 auto;color:#000;">'
-    . '<div style="text-align:center;font-size:22px;font-weight:bold;letter-spacing:6px;margin-bottom:6px;">供 货 合 同</div>'
-    . '<div style="text-align:right;font-size:12px;color:#555;margin-bottom:8px;">合同编号：{contract_no}</div>'
-    // 甲乙双方
-    // 顶部双方信息：纯文本块，甲方在上、乙方在下，不加边框也不用表格。
-    // 不用 table 是因为打印 CSS 里 `table td{text-align:center}` 会强制居中，
-    // 而这里整块都要左对齐；div 不命中该规则，天然按阅读习惯靠左
-    // 两块内容默认按客户资料 / 系统设置联动生成，可在合同编辑页整块改写（支持换行）
-    . '<div style="font-size:12px;line-height:1.9;text-align:left;margin-bottom:10px;">'
-    . '<div style="font-weight:bold;">甲方（需方）</div>'
-    . '<div style="margin-bottom:8px;">{party_a_info}</div>'
-    . '<div style="font-weight:bold;">乙方（供方）</div>'
-    . '<div>{party_b_info}</div>'
-    . '</div>'
-    . '<div style="font-size:12px;line-height:1.9;margin:10px 0;">根据《中华人民共和国民法典》及相关法律的规定，就甲方向乙方购买商品事宜，双方经友好协商签订如下合同：</div>'
-    // 第一条 采购清单
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第一条 设备采购清单</div>'
-    . '<div style="font-size:12px;line-height:1.9;">{purchase_desc}，{tax_note}；本合同设备备货周期为 {prep_days} 个工作日。</div>'
-    // 第二条 付款
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第二条 付款方式、步骤</div>'
-    . '<div style="font-size:12px;line-height:1.9;">{payment_terms}</div>'
-    // 第三条 收货验收
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第三条 收货时间、地点和验收</div>'
-    . '<div style="font-size:12px;line-height:1.9;">收货地点：{delivery_place}　甲方授权接货经办人：{receiver_name}　电话：{receiver_phone}<br>'
-    . '收到货后甲方验货，对产品质量有异议的，应当在收到货物之日以书面方式向乙方提出异议。逾期未提出的，视为验收合格，乙方完成交付义务。</div>'
-    // 第四条 保修
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第四条 产品的保修</div>'
-    . '<div style="font-size:12px;line-height:1.9;">{warranty}。24小时技术支持热线：{hotline}</div>'
-    // 第五条 争议解决
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第五条 争议的解决方式</div>'
-    . '<div style="font-size:12px;line-height:1.9;">履行合同过程中发生争议，双方应本着友好协商的态度解决。如协商无效，可向原告所在地人民法院提起相关诉讼。</div>'
-    // 第六条 其他
-    . '<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">第六条 其他</div>'
-    . '<div style="font-size:12px;line-height:1.9;">{terms}<br>本合同自双方授权代表签字之日起生效；本合同一式两份，双方各执一份。</div>'
-    // 合同总金额（附件已独立成页，不再内嵌明细表，故总金额上移到签章区之前）
-    . '<div style="text-align:right;font-size:13px;font-weight:bold;padding:6px 0;">合同总金额：￥{total_amount}（大写：{total_amount_cn}）</div>'
-    // 签章区
-    . '<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:14px;"><tr>'
-    // 签章区两块同样是可自定义文本。首行标题（甲方（签章）：）已包含在文本块默认值里，
-    // 模板不再重复写，否则打印出来是两行标题
-    . '<td style="border:1px solid #000;padding:10px;vertical-align:top;height:110px;text-align:left;">{party_a_sign}</td>'
-    . '<td style="border:1px solid #000;padding:10px;vertical-align:top;height:110px;text-align:left;">{party_b_sign}</td>'
-    . '</tr></table>'
-    // 附件：整份报价单，由 {attachment} 占位替换，打印时自动另起一页（版式取自 quote 类模板）
-    . '{attachment}'
-    . '</div>';
-    try {
-        $pdo->prepare("INSERT INTO print_templates (name,type,content,is_default) VALUES (?,?,?,1)")
-            ->execute([$contractTplName, 'sales_contract', $contractTplContent]);
-    } catch (Exception $e) {
-        error_log('print_templates sales_contract init failed: ' . $e->getMessage());
-    }
-    $templates = $pdo->query("SELECT * FROM print_templates ORDER BY type, is_default DESC")->fetchAll();
-}
+// 默认模板自愈（2026-11-12 收编）：产品项目方案单 / 产品目录 / 销售合同 三套内置模板，
+// 默认内容已集中到 includes/functions.php 的 default_print_template_html()（唯一来源）。
+// 原先产品目录只在「产品目录打印」页才创建，导致全新安装后模板列表里看不到它。
+ensure_default_print_templates($pdo);
+$templates = $pdo->query("SELECT * FROM print_templates ORDER BY type, is_default DESC")->fetchAll();
 ?>
 
 <div class="page-header">
@@ -156,7 +45,7 @@ if ($existContract->fetchColumn() == 0) {
 <div class="card">
     <div class="card-header">
         <h3 class="card-title">模板列表</h3>
-        <div class="alert alert-info" style="margin:0;padding:6px 12px;font-size:12px;">可用变量：{company_name} {company_address} {bill_no} {bill_date} {customer_name} {customer_phone} {customer_address} {customer_contact} {supplier_name} {warehouse_name} {employee_name} {employee_phone} {items} {total_amount} {total_amount_cn} {remark} {user_name} {tracking_no}<br><strong>销售合同专用：</strong>{contract_no} {quote_no} {sign_date} {purchase_desc} {tax_note} {prep_days} {payment_terms} {deposit_amount} {deposit_amount_cn} {balance_amount} {balance_amount_cn} {delivery_place} {receiver_name} {receiver_phone} {warranty} {hotline} {attachment}</div>
+        <div class="alert alert-info" style="margin:0;padding:6px 12px;font-size:12px;">可用变量：{company_name} {company_address} {bill_no} {bill_date} {customer_name} {customer_phone} {customer_address} {customer_contact} {supplier_name} {warehouse_name} {employee_name} {employee_phone} {items} {total_amount} {total_amount_cn} {remark} {user_name} {tracking_no}<br><strong>费用与优惠（2026-11-04 新增）：</strong>{fee_rows} {discount_row} {fee_total} {discount_amount}<br><strong>销售合同专用：</strong>{contract_no} {quote_no} {sign_date} {purchase_desc} {tax_note} {prep_days} {payment_terms} {deposit_amount} {deposit_amount_cn} {balance_amount} {balance_amount_cn} {delivery_place} {receiver_name} {receiver_phone} {warranty} {hotline} {attachment}<br><span style="color:#c0392b;">⚠️ 改造前创建/改过的模板不会自动出现费用与优惠：请手工在明细表 <code>&lt;/table&gt;</code> 后面加上 <code>{fee_rows}</code> 和 <code>{discount_row}</code></span></div>
     </div>
     <div class="card-body">
         <h4 style="margin-bottom:10px;font-size:14px;">📋 可用变量说明</h4>
@@ -180,6 +69,10 @@ if ($existContract->fetchColumn() == 0) {
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{items}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">商品明细行，自动匹配模板 &lt;thead&gt; 列名生成 &lt;tr&gt;。<br>支持的列名：<strong>序号</strong>、SKU/编码、商品名称/产品名称、规格、单位、数量、单价/价格、金额、备注、产品图片（base64 嵌入，120×90px）、描述（取商品描述字段）</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">全部</td></tr>
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{total_amount}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">合计金额</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">全部</td></tr>
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{total_amount_cn}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">合计金额大写（手动填写）</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">全部</td></tr>
+            <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{fee_rows}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">费用明细整块（运费 / 安装费 / 调试费…）。<strong>没有费用时输出空字符串，打印出来什么都没有</strong>，所以可以常驻放在明细表后面。报价单受「费用打印方式」控制：逐项列出，或只显示「其他费用」合计一行</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">报价单/销售单/销售出库单/销售合同</td></tr>
+            <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{discount_row}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">「整单优惠 −xxx（原因）」整行。<strong>优惠为 0 时输出空字符串</strong>，不会出现「−¥0.00」这种行</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">报价单/销售单/销售出库单/销售合同</td></tr>
+            <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{fee_total}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">费用合计金额（裸数字，如 3800.00），想自己排版时用</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">报价单/销售单/销售出库单/销售合同</td></tr>
+            <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{discount_amount}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">整单优惠金额（裸数字，无优惠时为 0.00），想自己排版时用</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">报价单/销售单/销售出库单/销售合同</td></tr>
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{remark}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">单据总备注</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">全部</td></tr>
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{user_name}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">制单人（当前登录用户）</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">全部</td></tr>
             <tr><td style="padding:4px 10px;border:1px solid #e2e8f0;"><code>{tracking_no}</code></td><td style="padding:4px 10px;border:1px solid #e2e8f0;">售后追踪码（含二维码图片和追踪码编号，无追踪码时为空）</td><td style="padding:4px 10px;border:1px solid #e2e8f0;">销售单/销售出库单</td></tr>

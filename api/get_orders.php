@@ -32,13 +32,24 @@ function column_exists($pdo, $table, $column) {
 }
 
 if ($type === 'sales' && $customerId > 0) {
+    if (!check_permission('finance_receive') && !check_permission('sales_receive')) {
+        json_response(false, '无权限：需要收款记录或销售收款登记权限');
+    }
     $payStatusExpr = column_exists($pdo, 'sales_orders', 'pay_status')
-        ? "COALESCE(pay_status,'unpaid') as pay_status"
+        ? "COALESCE(o.pay_status,'unpaid') as pay_status"
         : "'unpaid' as pay_status";
-    $stmt = $pdo->prepare("SELECT id, bill_no, customer_id, total_amount, COALESCE(received_amount,0) as received_amount, order_date, status, $payStatusExpr FROM sales_orders WHERE customer_id=? AND status NOT IN('draft','cancelled') ORDER BY id DESC");
-    $stmt->execute([$customerId]);
+    $scope = sales_scope_where(check_sales_all(), 'o', 'c');
+    $stmt = $pdo->prepare("SELECT o.id, o.bill_no, o.customer_id, o.total_amount, COALESCE(o.received_amount,0) as received_amount, o.order_date, o.status, $payStatusExpr
+        FROM sales_orders o
+        LEFT JOIN customers c ON c.id=o.customer_id
+        WHERE o.customer_id=? AND o.status NOT IN('draft','cancelled') {$scope['where']}
+        ORDER BY o.id DESC");
+    $stmt->execute(array_merge([$customerId], $scope['params']));
     $orders = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } elseif ($type === 'purchase' && $supplierId > 0) {
+    if (!check_permission('finance_payment')) {
+        json_response(false, '无权限：需要付款记录权限');
+    }
     $payStatusExpr = column_exists($pdo, 'purchase_orders', 'pay_status')
         ? "COALESCE(pay_status,'unpaid') as pay_status"
         : "'unpaid' as pay_status";

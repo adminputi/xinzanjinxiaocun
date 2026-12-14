@@ -6,6 +6,9 @@ require_once __DIR__ . '/../../includes/migration.php';
 run_migrations();
 $isAdmin = (get_user_role() === 'admin');
 $userId = get_user_id();
+// 数据范围（2026-11-25 统一）：勾了 crm_view_all 的角色（如销售经理）也能看全部客户，
+// 不再只有 admin。$isAdmin 仍用于"管理动作"（如分类管理等），数据范围一律看 $seeAll
+$seeAll = check_crm_all();
 
 $page = max(1, intval($_GET['page'] ?? 1));   // 只用于兼容老链接里的 ?page=3：现在列表是「加载更多」，不再翻页
 require_once __DIR__ . '/customer_list_partial.php';
@@ -19,7 +22,7 @@ $perPage = max(CRM_CUSTOMER_PAGE_MIN, min(CRM_CUSTOMER_PAGE_MAX, $perPage));
 
 // 取数和行渲染都交给公共片段：首屏和「加载更多」接口共用同一份，
 // 否则以后改了列表（列宽、按钮、跟进内容），接口返回的还是旧样子，两边必然对不上
-$q      = crm_customer_query($pdo, $userId, $isAdmin, $_GET, 1, $perPage);
+$q      = crm_customer_query($pdo, $userId, $seeAll, $_GET, 1, $perPage);
 $list   = $q['list'];
 $total  = $q['total'];
 $pages  = $q['pages'];
@@ -55,7 +58,13 @@ $owners = $pdo->query("SELECT id, real_name FROM users WHERE status=1 ORDER BY r
 
 <div class="page-header">
     <h1 class="page-title"><i class="fa-solid fa-users"></i> 客户资料</h1>
-    <button class="btn btn-primary" onclick="openCustomerForm()"><i class="fa-solid fa-plus"></i> 新增客户</button>
+    <div>
+        <?php if ($seeAll): ?>
+        <?php // 一键查重（2026-12-02）：全公司口径扫描，仅 admin/crm_view_all 可见（duplicates.php 内也校验） ?>
+        <a href="duplicates.php" class="btn btn-outline" style="margin-right:8px;"><i class="fa-solid fa-clone"></i> 一键查重</a>
+        <?php endif; ?>
+        <button class="btn btn-primary" onclick="openCustomerForm()"><i class="fa-solid fa-plus"></i> 新增客户</button>
+    </div>
 </div>
 
 <form class="filter-bar" method="get" style="flex-wrap:wrap;">
@@ -64,7 +73,7 @@ $owners = $pdo->query("SELECT id, real_name FROM users WHERE status=1 ORDER BY r
         <option value="0">全部来源</option>
         <?php foreach($sources as $s): ?><option value="<?=$s['id']?>" <?=$sourceId==$s['id']?'selected':''?>><?=htmlspecialchars($s['name'])?></option><?php endforeach; ?>
     </select>
-    <?php if ($isAdmin): ?>
+    <?php if ($seeAll): ?>
     <select name="owner_id" class="form-control" style="width:120px;">
         <option value="0">全部经理</option>
         <?php foreach($owners as $o): ?><option value="<?=$o['id']?>" <?=$ownerId==$o['id']?'selected':''?>><?=htmlspecialchars($o['real_name'])?></option><?php endforeach; ?>
@@ -320,7 +329,7 @@ mark.kw-hit { background:#fef9c3; color:#92400e; padding:0 1px; border-radius:2p
                 <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick(this.closest('.form-group').querySelector('[name=next_follow_at]'),7)">一周后 09:00</button>
                 <button type="button" class="btn btn-sm btn-outline" onclick="setNextFollowQuick(this.closest('.form-group').querySelector('[name=next_follow_at]'),null)">清除</button>
             </div>
-            <small style="color:var(--gray-500);">留空表示暂不计划下次跟进</small>
+            <small style="color:var(--gray-500);">留空表示暂不计划下次跟进；不能填写早于当前的时间</small>
         </div>
     </div>
 </div>

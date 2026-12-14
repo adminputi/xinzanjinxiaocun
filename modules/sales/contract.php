@@ -10,6 +10,8 @@ require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../includes/migration.php';
 // 业务员 / 状态筛选：报价、合同、订单、出库四个列表共用同一套
 require_once __DIR__ . '/bill_filter.php';
+// 业务回收站（二期）：删除合同前写快照
+require_once __DIR__ . '/../../includes/recycle_bin.php';
 require_permission('sales_contract');
 $pdo = getDB();
 run_migrations();
@@ -20,6 +22,7 @@ $isAdmin = (get_user_role() === 'admin');
 
 $employee = trim($_GET['employee'] ?? '');   // 按业务员筛：下拉直接选某个人
 $status   = $_GET['status'] ?? '';           // 按状态筛
+$dateRange = sales_date_range();             // 业务日期区间：按签约日期 sign_date 过滤
 
 $where = ''; $params = [];
 $conditions = [];
@@ -36,10 +39,15 @@ if ($status !== '') {
     $conditions[] = "ct.status = ?";
     $params[] = $status;
 }
-// 非admin用户只看自己创建的合同
-if (!$isAdmin) {
-    $conditions[] = "ct.user_id = ?";
-    $params[] = get_user_id();
+if ($dateRange['from'] !== '' && $dateRange['to'] !== '') {
+    $dc = sales_date_condition('ct', 'sign_date', $dateRange['from'], $dateRange['to']);
+    if ($dc['cond'] !== '') { $conditions[] = $dc['cond']; $params = array_merge($params, $dc['params']); }
+}
+// 数据范围（2026-11-25 统一）：勾了 sales_view_all 看全部；否则「客户归属本人 OR 本人创建」
+$scope = sales_scope_where(check_sales_all(), 'ct');
+if ($scope['where'] !== '') {
+    $conditions[] = ltrim($scope['where'], ' AND');
+    $params = array_merge($params, $scope['params']);
 }
 if ($conditions) {
     $where = "WHERE " . implode(" AND ", $conditions);
@@ -60,11 +68,19 @@ $stmt = $pdo->prepare("SELECT ct.*, c.name as customer_name, u.real_name as empl
 $stmt->execute($params); $list = $stmt->fetchAll();
 
 // 各合同已转订单金额（用于显示履约进度）
+// ⚠️ 必须与 contract_view.php 的额度控制**同口径**：订单的「价税合计 + 明细押金合计」。
+//    合同总金额现在是本单合计（含押金），这里若只 SUM(total_amount)（财务口径、不含押金），
+//    同一份合同会出现列表页显示「剩 2 万」、点进详情页却是「剩 0 已完成」，
+//    用户照着列表以为还能再转一单，点进去才发现额度早就用完了
 $orderedMap = [];
 if ($list) {
     $ids = array_column($list, 'id');
     $ph = implode(',', array_fill(0, count($ids), '?'));
-    $st = $pdo->prepare("SELECT contract_id, SUM(total_amount) amt FROM sales_orders WHERE contract_id IN ($ph) AND status<>'cancelled' GROUP BY contract_id");
+    $st = $pdo->prepare("SELECT so.contract_id,
+            SUM(so.total_amount + COALESCE((SELECT SUM(oi.quantity * oi.deposit_price)
+                FROM sales_order_items oi WHERE oi.order_id = so.id), 0)) amt
+        FROM sales_orders so WHERE so.contract_id IN ($ph) AND so.status<>'cancelled'
+        GROUP BY so.contract_id");
     $st->execute($ids);
     foreach ($st->fetchAll() as $r) { $orderedMap[$r['contract_id']] = floatval($r['amt']); }
 }
@@ -109,16 +125,21 @@ function contract_action($pdo, $action, $cid, $isAdmin) {
         if (intval($st->fetchColumn()) > 0) return ['ok' => false, 'msg' => '该合同已生成销售订单，无法删除'];
 
         $pdo->beginTransaction();
+        $rbId = 0;
         try {
+            // 快照要含盖章扫描件与来源报价单删除前的状态（draft/contract_id=NULL 是删除后才写入的）
+            $rbId = recycle_bin_capture_contract($pdo, $cid, 'contract.php:delete');
             $pdo->prepare("DELETE FROM sales_contracts WHERE id=?")->execute([$cid]);
             // 解绑来源报价单，使其可再次转合同或转订单
             $pdo->prepare("UPDATE sales_quotes SET status='draft', contract_id=NULL WHERE id=? AND contract_id=?")
                 ->execute([$contract['quote_id'], $cid]);
-            add_log(get_user_id(), 'delete', 'sales_contract', "删除销售合同: {$contract['contract_no']}");
+            recycle_bin_record_sales_post_delete($pdo, $rbId, 'contract');
+            add_log(get_user_id(), 'delete', 'sales_contract', "删除销售合同: {$contract['contract_no']}（已入回收站 #$rbId）");
             $pdo->commit();
-            return ['ok' => true, 'msg' => '合同已删除'];
+            return ['ok' => true, 'msg' => '合同已删除（可从回收站恢复）'];
         } catch (Exception $e) {
-            $pdo->rollBack();
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            recycle_bin_rollback_capture($rbId);
             error_log('Contract delete error: ' . $e->getMessage());
             return ['ok' => false, 'msg' => '删除失败：' . $e->getMessage()];
         }
@@ -172,14 +193,17 @@ if (!$isAjax) {
 }
 ?>
 
-<?php // 业务员下拉：只列在合同里实际出现过的人，避免离职的、从没签过合同的占一屏 ?>
-<?php $empOptions = $isAdmin ? sales_emp_options($pdo, 'sales_contracts') : []; ?>
+<?php // 业务员下拉：只列在合同里实际出现过的人，避免离职的、从没签过合同的占一屏。
+      // 2026-11-25 全员可见：选项按可见范围过滤——非 admin 只列出自己创建合同里出现过的业务员 ?>
+<?php $empOptions = $isAdmin
+    ? sales_emp_options($pdo, 'sales_contracts')
+    : sales_emp_options($pdo, 'sales_contracts', 'employee_id', null, '', 't.user_id = ?', [get_user_id()]); ?>
 <div class="page-header">
     <h1 class="page-title"><i class="fa-solid fa-file-signature"></i> 销售合同</h1>
     <div style="display:flex;gap:8px;">
         <?php if ($isAdmin): ?>
         <a href="payment_type.php" class="btn btn-outline"><i class="fa-solid fa-money-bill-wave"></i> 付款方式</a>
-        <a href="sign_preset.php" class="btn btn-outline"><i class="fa-solid fa-stamp"></i> 乙方签章预设</a>
+        <a href="sign_preset.php" class="btn btn-outline"><i class="fa-solid fa-stamp"></i> 乙方主体预设</a>
         <?php endif; ?>
         <a href="contract_form.php" class="btn btn-primary"><i class="fa-solid fa-plus"></i> 新增销售合同</a>
     </div>
@@ -188,10 +212,10 @@ if (!$isAjax) {
 <form class="filter-bar" method="get">
     <div class="search-box"><i class="fa-solid fa-search"></i><input type="text" name="search" class="form-control" placeholder="搜索合同号/客户/报价单/业务员..." value="<?= htmlspecialchars($search) ?>"></div>
     <button type="submit" class="btn btn-primary btn-sm">查询</button>
-    <?php // 业务员筛选只给管理员：其他人本来就只看得到自己签的合同，下拉里也只会有一个人 ?>
-    <?php if ($isAdmin): ?><?= sales_emp_select($empOptions, $employee) ?><?php endif; ?>
+    <?= sales_emp_select($empOptions, $employee) ?>
     <?= sales_status_select($statusLabels, $status) ?>
-    <?php if($search || $employee || $status): ?><a href="contract.php" class="btn btn-outline btn-sm">清除</a><?php endif; ?>
+    <?= sales_date_inputs($dateRange['from'], $dateRange['to'], $dateRange['range'], $dateRange['error']) ?>
+    <?php if($search || $employee || $status || $dateRange['from'] || $dateRange['to'] || $dateRange['range']): ?><a href="contract.php" class="btn btn-outline btn-sm">清除</a><?php endif; ?>
 </form>
 
 <div class="card"><div class="card-body" style="padding:0;"><div class="table-container">
@@ -204,7 +228,7 @@ if (!$isAjax) {
 ?>
 <tr>
     <td><a href="contract_view.php?id=<?=$item['id']?>"><strong><?= htmlspecialchars($item['contract_no']) ?></strong></a></td>
-    <td><?= htmlspecialchars($item['customer_name']?:'-') ?></td>
+    <td><?= customer_link($item['customer_id'] ?? 0, trim((string)($item['party_a_name'] ?? '')) ?: $item['customer_name']) ?></td>
     <td><a href="quote_view.php?id=<?=$item['quote_id']?>"><?= htmlspecialchars($item['quote_no']?:'-') ?></a></td>
     <td><strong>¥<?= format_money($item['total_amount']) ?></strong></td>
     <td>¥<?= format_money($ordered) ?><?php if ($remain > 0.009): ?><small style="color:var(--gray-500);"> 剩<?= format_money($remain) ?></small><?php endif; ?></td>
@@ -247,7 +271,7 @@ if (!$isAjax) {
 
 <?php if($pages>1): ?><div class="pagination" id="contractPagination"><span class="info">共<?=$total?>条/<?=$pages?>页</span>
 <?php // 翻页要带上当前所有筛选条件，否则一点第 2 页搜索词/业务员就丢了 ?>
-<?php for($i=max(1,$page-2);$i<=min($pages,$page+2);$i++): ?><a href="?<?=sales_page_query($i, ['search','employee','status'])?>" class="<?=$i==$page?'active':''?>"><?=$i?></a><?php endfor; ?></div><?php endif; ?>
+<?php for($i=max(1,$page-2);$i<=min($pages,$page+2);$i++): ?><a href="?<?=sales_page_query($i, ['search','employee','status','date_from','date_to','range'])?>" class="<?=$i==$page?'active':''?>"><?=$i?></a><?php endfor; ?></div><?php endif; ?>
 
 <script>
 // 删除/确认生效/终止：AJAX 提交，成功后就地刷新列表，不再整页跳转（避免空白页）

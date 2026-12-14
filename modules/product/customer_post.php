@@ -4,6 +4,7 @@
  * 由 customer.php 在输出任何 HTML 之前 require，既可返回 JSON（AJAX），也可 PRG 跳转
  * 依赖在引入前已准备好的：$pdo、$isAjax、$page、$search
  */
+require_once __DIR__ . '/../../includes/recycle_bin.php';
 
 /**
  * @return array ['ok'=>bool,'msg'=>string,'type'=>string]
@@ -27,6 +28,13 @@ function customer_handle_post($pdo, $ajax = false) {
         if ($cName === '') {
             $msg = '客户名称不能为空';
             $msgType = 'danger';
+        } elseif ($id > 0 && !check_crm_all()) {
+            // 归属校验（2026-11-25 堵旁路）：编辑前确认客户归属本人，防手敲 id 绕过列表
+            $st = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+            $st->execute([$id]);
+            if (intval($st->fetchColumn()) !== intval(get_user_id())) {
+                return ['ok' => false, 'msg' => '无权限修改该客户（归属人为其他业务员）', 'type' => 'danger'];
+            }
         } else {
             // 编码查重：code 列没有 UNIQUE 约束（历史重复数据会让加约束直接失败），
             // 只能在应用层挡，否则两个入口各生成各的会撞号
@@ -69,6 +77,14 @@ function customer_handle_post($pdo, $ajax = false) {
         }
     } elseif ($action === 'delete') {
         $id = intval($_POST['id'] ?? 0);
+        // 归属校验（2026-11-25 堵旁路）：与编辑同一口径
+        if (!check_crm_all()) {
+            $st = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+            $st->execute([$id]);
+            if (intval($st->fetchColumn()) !== intval(get_user_id())) {
+                return ['ok' => false, 'msg' => '无权限删除该客户（归属人为其他业务员）', 'type' => 'danger'];
+            }
+        }
         // 客户被单据引用即不可物理删除（删除会让该客户的应收从全系统统计中蒸发）
         $chk = check_refs($id, [
             '销售订单'   => "SELECT COUNT(*) FROM sales_orders WHERE customer_id=?",
@@ -85,9 +101,20 @@ function customer_handle_post($pdo, $ajax = false) {
             $st = $pdo->prepare("SELECT name FROM customers WHERE id=?");
             $st->execute([$id]);
             $cname = $st->fetchColumn();
-            $pdo->prepare("DELETE FROM customers WHERE id=?")->execute([$id]);
-            add_log(get_user_id(), 'delete', 'customer', "删除客户: {$cname}(ID:$id)");
-            $msg = '客户已删除：' . $cname;
+            $entryId = 0;
+            $pdo->beginTransaction();
+            try {
+                $entryId = recycle_bin_capture_customer($pdo, $id, 'product/customer_post.php delete');
+                $pdo->prepare("DELETE FROM customers WHERE id=?")->execute([$id]);
+                add_log(get_user_id(), 'delete_to_recycle', 'customer', "删除客户到回收站: {$cname}(ID:$id)");
+                $pdo->commit();
+                $msg = '客户已删除（可在回收站恢复）：' . $cname;
+            } catch (Exception $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                recycle_bin_rollback_capture($entryId);
+                $msg = '删除失败：' . $e->getMessage();
+                $msgType = 'danger';
+            }
         }
     } else {
         $msg = '未知操作';

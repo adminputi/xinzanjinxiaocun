@@ -62,12 +62,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'withd
 }
 
 $isAdminRet = (get_user_role() === 'admin');
+// 数据范围（2026-11-25 统一）：勾了 sales_view_all 看全部；否则「客户归属本人 OR 本人创建」
+$seeAllRet = check_sales_all();
 $retWhere = ''; $retParams = [];
-if (!$isAdminRet) {
-    $retWhere = "WHERE sr.user_id = ?";
-    $retParams[] = get_user_id();
+if (!$seeAllRet) {
+    $uid = intval(get_user_id());
+    $retWhere = "WHERE (c.owner_id = $uid OR sr.user_id = $uid)";
 }
-$stmt = $pdo->prepare("SELECT COUNT(*) FROM sales_returns sr $retWhere");
+$stmt = $pdo->prepare("SELECT COUNT(*) FROM sales_returns sr LEFT JOIN customers c ON sr.customer_id=c.id $retWhere");
 $stmt->execute($retParams);
 $total = $stmt->fetchColumn();
 $pages = ceil($total/$perPage);
@@ -75,9 +77,9 @@ $stmt = $pdo->prepare("SELECT sr.*, c.name as customer_name, w.name as warehouse
 $stmt->execute($retParams);
 $list = $stmt->fetchAll();
 
-$customers = $isAdminRet ? get_options('customers','id','name','status=1') : get_options('customers','id','name',[['status','=',1],['owner_id','=',get_user_id()]]);
+$customers = $seeAllRet ? get_options('customers','id','name','status=1') : get_options('customers','id','name',[['status','=',1],['owner_id','=',get_user_id()]]);
 $warehouses = get_options('warehouses','id','name','status=1');
-$products = $pdo->query("SELECT id,sku,name,sale_price FROM products WHERE status=1")->fetchAll();
+$products = $pdo->query("SELECT id,sku,name,sale_price FROM products WHERE status=1 ORDER BY sort_order, id")->fetchAll();
 
 // POST保存/更新/撤回退货单
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -95,19 +97,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $pdo->beginTransaction();
         try {
+            // 含税口径（2026-10-27）：与销售出库单、销售订单对齐 —— 行金额 = 数量×单价×(1+税率)
+            // ⚠️ 退货单必须和出库单同口径，否则客户对账会算错：对账是「Σ出库 − Σ退货」，
+            //    出库改成含税 100 万、退货还是不含税 97 万，净额凭空多出 3 万税额。
+            //    退税这件事本身就是按含税金额退的（客户当初付的就是含税价）
+            $taxRate = floatval($_POST['tax_rate'] ?? 0);
+            if ($taxRate < 0) $taxRate = 0;
+            // 税额算法（2026-11-10）：退货必须与原出库单同口径（对账 Σ出库−Σ退货），
+            // 价内税出库的退货也要按 ÷(1−税率) 算，否则净额凭空差一块
+            $taxMode = (intval($_POST['tax_mode'] ?? 1) === 2 && $taxRate > 0) ? 2 : 1;
+            if ($taxMode === 2 && $taxRate >= 100) $taxRate = 99.99;
+
             $totalAmount = 0; $itemData = [];
             foreach ($pids as $i => $pid) {
                 $qty = floatval($qtys[$i]??0); $price = floatval($prices[$i]??0);
-                if ($pid && $qty>0) { $amt=$qty*$price; $totalAmount+=$amt; $itemData[]=['pid'=>intval($pid),'qty'=>$qty,'price'=>$price,'amt'=>$amt]; }
+                if ($pid && $qty>0) {
+                    $amt = calc_doc_row_amount($qty, $price, $taxRate, $taxMode);
+                    $totalAmount += $amt;
+                    $itemData[]=['pid'=>intval($pid),'qty'=>$qty,'price'=>$price,'amt'=>$amt];
+                }
             }
             if (empty($itemData)) { $error='至少添加一个商品'; $pdo->rollBack(); }
             else {
+                // 退货单归属跟客户走（2026-11-04）：退货单没有关联订单字段继承不了
+                // 父单归属，客户归哪个业务经理（customers.owner_id），退货就归谁看
+                $owStmt = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+                $owStmt->execute([$customerId]);
+                $retOwnerId = intval($owStmt->fetchColumn());
+                $retOwner = $retOwnerId > 0 ? $retOwnerId : get_user_id();
                 if ($action === 'update' && $editId > 0) {
                     $stmt = $pdo->prepare("SELECT * FROM sales_returns WHERE id=?");
                     $stmt->execute([$editId]);
                     $old = $stmt->fetch();
                     if ($old && $old['status'] === 'draft') {
-                        $pdo->prepare("UPDATE sales_returns SET customer_id=?,warehouse_id=?,total_amount=?,return_date=?,remark=?,created_at=? WHERE id=?")->execute([$customerId,$warehouseId,$totalAmount,$returnDate,$remark,date('Y-m-d H:i:s'),$editId]);
+                        $pdo->prepare("UPDATE sales_returns SET customer_id=?,warehouse_id=?,total_amount=?,tax_rate=?,tax_mode=?,return_date=?,remark=?,user_id=?,created_at=? WHERE id=?")->execute([$customerId,$warehouseId,round($totalAmount,2),$taxRate,$taxMode,$returnDate,$remark,$retOwner,date('Y-m-d H:i:s'),$editId]);
                         $pdo->prepare("DELETE FROM sales_return_items WHERE return_id=?")->execute([$editId]);
                         $insStmt = $pdo->prepare("INSERT INTO sales_return_items (return_id,product_id,quantity,price,amount) VALUES (?,?,?,?,?)");
                         foreach ($itemData as $it) {
@@ -117,7 +140,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 } else {
                     $billNo = generate_bill_no('XT');
-                    $pdo->prepare("INSERT INTO sales_returns (bill_no,customer_id,warehouse_id,total_amount,return_date,remark,user_id,created_at) VALUES (?,?,?,?,?,?,?,?)")->execute([$billNo,$customerId,$warehouseId,$totalAmount,$returnDate,$remark,get_user_id(),date('Y-m-d H:i:s')]);
+                    $pdo->prepare("INSERT INTO sales_returns (bill_no,customer_id,warehouse_id,total_amount,tax_rate,tax_mode,return_date,remark,user_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")->execute([$billNo,$customerId,$warehouseId,round($totalAmount,2),$taxRate,$taxMode,$returnDate,$remark,$retOwner,date('Y-m-d H:i:s')]);
                     $retId = $pdo->lastInsertId();
                     $insStmt = $pdo->prepare("INSERT INTO sales_return_items (return_id,product_id,quantity,price,amount) VALUES (?,?,?,?,?)");
                     foreach ($itemData as $it) {
@@ -160,7 +183,7 @@ if ($editId > 0) {
 <?php if ($list): foreach ($list as $item): ?>
 <tr>
     <td><strong><?=$item['bill_no']?></strong></td>
-    <td><?=htmlspecialchars($item['customer_name']?:'-')?></td>
+    <td><?=customer_link($item['customer_id'] ?? 0, $item['customer_name'])?></td>
     <td><?=htmlspecialchars($item['warehouse_name']?:'-')?></td>
     <td><strong>¥<?=format_money($item['total_amount'])?></strong></td>
     <td><?=$item['created_at']?></td>
@@ -193,17 +216,41 @@ if ($editId > 0) {
         <div class="form-group"><label class="form-label">仓库 <span class="required">*</span></label><select name="warehouse_id" id="sretWarehouseId" class="form-control" required><option value="">选择仓库</option><?php foreach($warehouses as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select></div>
         <div class="form-group"><label class="form-label">退货日期</label><input type="date" name="return_date" id="sretReturnDate" class="form-control" value="<?=date('Y-m-d')?>"></div>
     </div>
+    <?php // 税率（2026-10-27 新增）：退货单必须与出库单同口径 —— 客户对账是「Σ出库 − Σ退货」。
+          // ⚠️ 退货单没有反向关联出库单的字段，带不出税率，只能由用户按原出库单手工填；
+          //    默认是 0（与改造前一致），含税业务一定要记得改，否则对账会凭空多出税额 ?>
+    <div class="form-row">
+        <div class="form-group">
+            <label class="form-label">税率(%)</label>
+            <input type="number" step="0.01" min="0" max="100" name="tax_rate" id="sretTaxRate" class="form-control" value="0" oninput="recalcAllSRows()">
+            <small style="color:var(--gray-500);">退货金额为<strong>含税金额</strong>；含税业务请填<strong>与原出库单相同的税率</strong></small>
+        </div>
+        <div class="form-group">
+            <label class="form-label">税额算法</label>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:13px;font-weight:400;margin:0 10px 0 0;cursor:pointer;">
+                <input type="radio" name="tax_mode" value="1" checked onchange="recalcAllSRows()" style="width:auto;">价外
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:13px;font-weight:400;margin:0;cursor:pointer;"
+                   title="含税 = 不含税 ÷ (1−税率)，需与原出库单同口径">
+                <input type="radio" name="tax_mode" value="2" onchange="recalcAllSRows()" style="width:auto;">价内
+            </label>
+            <small style="color:var(--gray-500);display:block;">选与原出库单一致的算法</small>
+        </div>
+    </div>
     <div class="flex-between mb-2"><label class="form-label" style="margin:0;">商品明细</label><button type="button" class="btn btn-sm btn-outline" onclick="addSRow()"><i class="fa-solid fa-plus"></i> 添加</button></div>
     <div class="table-container"><table>
-        <thead><tr><th>商品</th><th style="width:100px">数量</th><th style="width:100px">单价</th><th style="width:120px">金额</th><th style="width:50px"></th></tr></thead>
+        <thead><tr><th>商品</th><th style="width:100px">数量</th><th style="width:100px">单价</th><th class="col-staxprice" style="width:100px;display:none;" title="单价按本单税率/算法换算的含税单价，只读">含税单价</th><th style="width:120px">金额</th><th style="width:50px"></th></tr></thead>
         <tbody id="sReturnItems"><tr id="sretTpl">
             <td><select name="product_id[]" class="form-control" onchange="updateSRp(this)" required><option value="">选择商品</option><?php foreach($products as $p): ?><option value="<?=$p['id']?>" data-price="<?=$p['sale_price']?>"><?=$p['name'].' ['.$p['sku'].']'?></option><?php endforeach; ?></select></td>
             <td><input type="number" step="0.01" name="quantity[]" class="form-control srqty" value="1" onchange="calcSRow(this)" required></td>
             <td><input type="number" step="0.01" name="price[]" class="form-control srprice" value="0" onchange="calcSRow(this)" required></td>
+            <?php // 含税单价（2026-11-11 方案 c）：只读展示列，随税率>0 显隐，由 calcSRow 统一同步 ?>
+            <td class="col-staxprice" style="display:none;"><input type="text" class="form-control srtprice" value="0" readonly></td>
             <td><input type="text" class="form-control sramt" value="0" readonly></td>
             <td><button type="button" class="btn btn-sm btn-danger" onclick="this.closest('tr').remove();calcSRTotal()">×</button></td>
         </tr></tbody>
-        <tfoot><tr><td colspan="3" class="text-right"><strong>合计：</strong></td><td><strong id="sretTotal">¥0.00</strong></td><td></td></tr></tfoot>
+        <?php // 税率>0 时在标签上标出来：这时明细里「数量×单价」≠「金额」列，明示避免误解 ?>
+        <tfoot><tr><td colspan="3" class="text-right"><strong>合计<span id="sretTaxLabel"></span>：</strong></td><td><strong id="sretTotal">¥0.00</strong></td><td></td></tr></tfoot>
     </table></div>
     <div class="form-group mt-2"><label class="form-label">备注</label><textarea name="remark" id="sretRemark" class="form-control" rows="2"></textarea></div>
 </div>
@@ -220,6 +267,11 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('sretWarehouseId').value = '<?=$editData['warehouse_id']?>';
     document.getElementById('sretReturnDate').value = '<?=$editData['return_date']?>';
     document.getElementById('sretRemark').value = '<?=js_escape($editData['remark']??'')?>';
+    // 回填原单据税率（用 ?? 兜底迁移未跑的库）：行金额要按它当年保存的税率还原，
+    // 否则打开编辑、随便改一下数量，金额就被按「不含税」重算回去了
+    document.getElementById('sretTaxRate').value = '<?=floatval($editData['tax_rate']??0)?>';
+    // 税额算法回显（2026-11-10）：行金额要按它当年保存的算法还原
+    var srtm = document.querySelector('input[name="tax_mode"][value="<?=intval($editData['tax_mode']??1)===2?2:1?>"]'); if (srtm) srtm.checked = true;
     document.getElementById('sretSubmitBtn').textContent = '更新退货';
     document.getElementById('sretTpl').style.display = 'none';
     <?php foreach ($editItems as $ei): ?>
@@ -236,7 +288,8 @@ document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelectorAll('#sReturnItems tr:not([style*="display: none"])').length === 0) {
         document.getElementById('sretTpl').style.display = '';
     }
-    calcSRTotal();
+    // 按回填的税率把所有行重算一遍（明细里的 amount 本就是含税值，重算保证一致）
+    recalcAllSRows();
     openModal('retModal');
 });
 </script>
@@ -251,6 +304,10 @@ function resetSReturnForm(){
     document.getElementById('sretWarehouseId').selectedIndex = 0;
     document.getElementById('sretReturnDate').value = '<?=date('Y-m-d')?>';
     document.getElementById('sretRemark').value = '';
+    // 税率复位：新增时默认不含税，不能沿用上一次/编辑时留下的税率
+    document.getElementById('sretTaxRate').value = '0';
+    // 税额算法复位为价外
+    var srtr = document.querySelector('input[name="tax_mode"][value="1"]'); if (srtr) srtr.checked = true;
     document.getElementById('sretSubmitBtn').textContent = '保存退货';
     var items = document.getElementById('sReturnItems');
     var rows = items.querySelectorAll('tr:not(#sretTpl)');
@@ -259,12 +316,33 @@ function resetSReturnForm(){
     document.getElementById('sretTpl').querySelector('select').selectedIndex = 0;
     document.getElementById('sretTpl').querySelector('.srqty').value = 1;
     document.getElementById('sretTpl').querySelector('.srprice').value = 0;
+    document.getElementById('sretTpl').querySelector('.srtprice').value = 0;
     document.getElementById('sretTpl').querySelector('.sramt').value = 0;
     document.getElementById('sretTotal').textContent = '¥0.00';
 }
-function addSRow(){var tpl=document.getElementById('sretTpl');var row=tpl.cloneNode(true);row.removeAttribute('id');row.querySelector('select').selectedIndex=0;row.querySelector('.srqty').value=1;row.querySelector('.srprice').value=0;row.querySelector('.sramt').value=0;document.getElementById('sReturnItems').appendChild(row);}
-function calcSRow(el){var row=el.closest('tr');var q=parseFloat(row.querySelector('.srqty').value)||0;var p=parseFloat(row.querySelector('.srprice').value)||0;row.querySelector('.sramt').value=(q*p).toFixed(2);calcSRTotal();}
-function calcSRTotal(){var t=0;document.querySelectorAll('#sReturnItems .sramt').forEach(function(a){t+=parseFloat(a.value)||0;});document.getElementById('sretTotal').textContent='¥'+t.toFixed(2);}
+function addSRow(){var tpl=document.getElementById('sretTpl');var row=tpl.cloneNode(true);row.removeAttribute('id');row.querySelector('select').selectedIndex=0;row.querySelector('.srqty').value=1;row.querySelector('.srprice').value=0;row.querySelector('.srtprice').value=0;row.querySelector('.sramt').value=0;document.getElementById('sReturnItems').appendChild(row);}
+// ===== 退货单行金额（2026-10-27：与出库单/订单对齐为含税口径）=====
+// ⚠️ 与后端 calc_doc_row_amount() 同一套公式，且必须与出库单同税率：
+//    客户对账是「Σ出库 − Σ退货」，两边口径不同会让净额凭空多出一个税额
+function getSRTaxRate(){var v=parseFloat(document.getElementById('sretTaxRate').value)||0;return v>0?v:0;}
+// 税额算法（2026-11-10）：1=价外 2=价内，需与原出库单同口径；与后端 calc_tax_row_amount() 同一套公式
+function getSRTaxMode(){var sel=document.querySelector('input[name="tax_mode"]:checked');return sel&&sel.value==='2'?2:1;}
+function calcSRow(el){var row=el.closest('tr');var q=parseFloat(row.querySelector('.srqty').value)||0;var p=parseFloat(row.querySelector('.srprice').value)||0;var r=getSRTaxRate()/100,mode=getSRTaxMode(),amt;if(mode===2){if(r>=1)r=0.9999;amt=q*p/(1-r);}else{amt=q*p*(1+r);}row.querySelector('.sramt').value=amt.toFixed(2);
+    // 含税单价（2026-11-11 方案 c）：税率>0 时显示该列并同步值（纯单价换算，与行金额同一套公式）；金额列仍为权威
+    var showTp=getSRTaxRate()>0;
+    document.querySelectorAll('.col-staxprice').forEach(function(c){c.style.display=showTp?'':'none';});
+    var tp=row.querySelector('.srtprice');
+    if(tp){tp.value=(p*(mode===2?1/(1-(r>=1?0.9999:r)):1+r)).toFixed(2);}
+    calcSRTotal();}
+// 改税率时所有行都要重算，不能只重算当前编辑的那一行
+function recalcAllSRows(){document.querySelectorAll('#sReturnItems .srqty').forEach(function(q){calcSRow(q);});}
+function calcSRTotal(){
+    var t=0;
+    document.querySelectorAll('#sReturnItems .sramt').forEach(function(a){t+=parseFloat(a.value)||0;});
+    document.getElementById('sretTotal').textContent='¥'+t.toFixed(2);
+    var lbl=document.getElementById('sretTaxLabel'),rate=getSRTaxRate();
+    if(lbl) lbl.textContent = rate>0 ? '（含'+rate+'%税）' : '';
+}
 function updateSRp(sel){var row=sel.closest('tr');var p=sel.options[sel.selectedIndex].getAttribute('data-price')||0;row.querySelector('.srprice').value=p;calcSRow(row.querySelector('.srprice'));}
 function showReturnWithdraw(id, billNo) {
     document.getElementById('srWithdrawId').value = id;

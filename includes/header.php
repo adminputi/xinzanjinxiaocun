@@ -1,6 +1,8 @@
 <?php
 require_once __DIR__ . '/auth.php';
 set_security_headers();
+// 时区必须在任何 date() / time() 之前生效，所以放在最前面（含 MySQL 会话时区，见函数注释）
+apply_system_timezone();
 $currentPage = basename($_SERVER['SCRIPT_NAME']);
 $requestDir = dirname($_SERVER['SCRIPT_NAME']);
 $requestDir = str_replace('\\', '/', $requestDir);
@@ -144,10 +146,54 @@ $pageTitle = get_page_name($_SERVER['SCRIPT_NAME']);
                 </div>
             </div>
         </header>
+        <!-- 编辑资料弹窗（2026-11-14 移出 content-wrapper）：
+             AJAX 导航会整体替换 .content-wrapper 的 innerHTML，弹窗放在里面会被从 DOM 删掉，
+             之后点「编辑资料」就没了反应。放在内容区外则导航后依然存在。 -->
+        <div class="modal-overlay" id="profileModal">
+            <div class="modal modal-md">
+                <div class="modal-header"><h3 class="modal-title">编辑资料</h3><button class="modal-close" onclick="closeModal('profileModal')">&times;</button></div>
+                <div class="modal-body">
+                    <div id="profileMsg" style="display:none;margin-bottom:12px;"></div>
+                    <h4 class="profile-section-title">基本信息</h4>
+                    <form id="profileForm">
+                    <?= csrf_field() ?>
+                    <div class="form-group"><label class="form-label">用户名</label><input type="text" class="form-control" value="<?= get_user_name() ?>" disabled></div>
+                    <div class="form-group"><label class="form-label">真实姓名</label><input type="text" name="real_name" class="form-control" id="profRealName"></div>
+                    <div class="form-group"><label class="form-label">邮箱</label><input type="email" name="email" class="form-control" id="profEmail"></div>
+                    <div class="form-group"><label class="form-label">手机号</label><input type="text" name="phone" class="form-control" id="profPhone"></div>
+                    <div class="form-group" style="text-align:right;margin-bottom:0;">
+                        <button type="submit" class="btn btn-primary"><i class="fa-solid fa-check"></i> 保存基本信息</button>
+                    </div>
+                    </form>
+                    <hr class="profile-divider">
+                    <h4 class="profile-section-title">修改密码</h4>
+                    <div id="pwdMsg" style="display:none;margin-bottom:12px;"></div>
+                    <form id="passwordForm">
+                    <?= csrf_field() ?>
+                    <div class="form-row">
+                        <div class="form-group"><label class="form-label">原密码 <span class="required">*</span></label><input type="password" name="old_password" class="form-control" required></div>
+                        <div class="form-group"><label class="form-label">新密码 <span class="required">*</span></label><input type="password" name="new_password" class="form-control" required minlength="8" placeholder="至少8位，含大小写+数字"></div>
+                        <div class="form-group"><label class="form-label">确认新密码 <span class="required">*</span></label><input type="password" name="confirm_password" class="form-control" required minlength="8"></div>
+                    </div>
+                    <div class="form-group" style="text-align:right;margin-bottom:0;">
+                        <button type="submit" class="btn btn-outline"><i class="fa-solid fa-key"></i> 修改密码</button>
+                    </div>
+                    </form>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" onclick="closeModal('profileModal')">关闭</button>
+                </div>
+            </div>
+        </div>
         <div class="content-wrapper">
 <?php // 全局 CSRF 令牌：AJAX 操作（列表页删除/转订单等）从这里取，避免依赖某个表单 ?>
 <input type="hidden" name="_csrf_token" id="globalCsrfToken" value="<?= csrf_token() ?>">
 <?php
+// 全局 flash 消息（2026-11-14）：渲染点从"各页面自己调 flash_show()"上收到这里——
+// 以前 sales 模块页面都没有渲染点，flash_set('合同已保存') 后 redirect 过来的页面不显示，
+// 消息躺在 session 里，直到点到某个带渲染点的老页面（商品/库存等）才冒出来，像"攒着一起还"。
+// flash_show() 读即清 + 空安全：这里先消费后，各页面自己的 flash_show() 自动变空操作，不会重复显示
+flash_show();
 // 授权状态提醒横幅
 $_licenseAlert = null;
 if (file_exists(__DIR__ . '/license.php') && function_exists('license_get_alert')) {
@@ -166,43 +212,7 @@ if ($_licenseAlert):
     <a href="<?=$siteRoot?>/modules/system/license.php" style="color:inherit;font-weight:600;white-space:nowrap;">查看详情 →</a>
 </div>
 <?php endif; ?>
-<!-- 编辑资料弹窗 -->
-<div class="modal-overlay" id="profileModal">
-    <div class="modal modal-md">
-        <div class="modal-header"><h3 class="modal-title">编辑资料</h3><button class="modal-close" onclick="closeModal('profileModal')">&times;</button></div>
-        <div class="modal-body">
-            <div id="profileMsg" style="display:none;margin-bottom:12px;"></div>
-            <h4 class="profile-section-title">基本信息</h4>
-            <form id="profileForm">
-            <?= csrf_field() ?>
-            <div class="form-group"><label class="form-label">用户名</label><input type="text" class="form-control" value="<?= get_user_name() ?>" disabled></div>
-            <div class="form-group"><label class="form-label">真实姓名</label><input type="text" name="real_name" class="form-control" id="profRealName"></div>
-            <div class="form-group"><label class="form-label">邮箱</label><input type="email" name="email" class="form-control" id="profEmail"></div>
-            <div class="form-group"><label class="form-label">手机号</label><input type="text" name="phone" class="form-control" id="profPhone"></div>
-            <div class="form-group" style="text-align:right;margin-bottom:0;">
-                <button type="submit" class="btn btn-primary"><i class="fa-solid fa-check"></i> 保存基本信息</button>
-            </div>
-            </form>
-            <hr class="profile-divider">
-            <h4 class="profile-section-title">修改密码</h4>
-            <div id="pwdMsg" style="display:none;margin-bottom:12px;"></div>
-            <form id="passwordForm">
-            <?= csrf_field() ?>
-            <div class="form-row">
-                <div class="form-group"><label class="form-label">原密码 <span class="required">*</span></label><input type="password" name="old_password" class="form-control" required></div>
-                <div class="form-group"><label class="form-label">新密码 <span class="required">*</span></label><input type="password" name="new_password" class="form-control" required minlength="8" placeholder="至少8位，含大小写+数字"></div>
-                <div class="form-group"><label class="form-label">确认新密码 <span class="required">*</span></label><input type="password" name="confirm_password" class="form-control" required minlength="8"></div>
-            </div>
-            <div class="form-group" style="text-align:right;margin-bottom:0;">
-                <button type="submit" class="btn btn-outline"><i class="fa-solid fa-key"></i> 修改密码</button>
-            </div>
-            </form>
-        </div>
-        <div class="modal-footer">
-            <button type="button" class="btn btn-outline" onclick="closeModal('profileModal')">关闭</button>
-        </div>
-    </div>
-</div>
+<!-- 编辑资料弹窗已移至 header 与 content-wrapper 之间（2026-11-14）：AJAX 导航替换内容区会把里面的弹窗节点删掉 -->
 <script>
 function toggleUserMenu() {
     var menu = document.getElementById('userMenu');
@@ -291,6 +301,67 @@ function changePassword(e) {
     return false;
 }
 </script>
+<?php // ===== 附件图片灯箱（2026-11-25，全站公共）：图片附件页内放大查看，配 functions.php 的 attachment_html() ===== ?>
+<style>
+.attach-thumb{height:64px;max-width:120px;object-fit:cover;border-radius:6px;border:1px solid var(--gray-200,#e2e8f0);display:block;}
+#imgLightbox{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:99999;display:none;align-items:center;justify-content:center;}
+#imgLightbox img{max-width:92vw;max-height:88vh;box-shadow:0 8px 40px rgba(0,0,0,.5);}
+#imgLightbox .lb-bar{position:absolute;top:14px;right:20px;display:flex;gap:16px;align-items:center;}
+#imgLightbox .lb-bar a,#imgLightbox .lb-bar button{color:#fff;font-size:14px;background:none;border:1px solid rgba(255,255,255,.5);border-radius:6px;padding:5px 14px;cursor:pointer;text-decoration:none;}
+#imgLightbox .lb-bar button:hover,#imgLightbox .lb-bar a:hover{background:rgba(255,255,255,.15);}
+#imgLightbox .lb-name{position:absolute;top:18px;left:20px;color:rgba(255,255,255,.85);font-size:13px;max-width:60vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+</style>
+<div id="imgLightbox" title="点击空白处关闭">
+    <span class="lb-name"></span>
+    <div class="lb-bar"><a id="imgLightboxDl" href="#" download>⬇ 下载</a><button type="button" onclick="closeLightbox()">关闭 (Esc)</button></div>
+    <img id="imgLightboxImg" alt="">
+</div>
+<script>
+(function () {
+    var IMG_EXTS = ['jpg','jpeg','png','gif','webp','bmp'];
+    // JS 版附件渲染（与 PHP 的 attachment_html() 同逻辑）：跟进记录等动态拼接处调用
+    window.isImagePath = function (p) {
+        var e = String(p || '').split('.').pop().toLowerCase();
+        return IMG_EXTS.indexOf(e) >= 0;
+    };
+    function escHtml(s) {
+        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    window.attachmentHtml = function (path, name) {
+        if (!path) return '';
+        var url = '<?= $siteRoot ?>/' + encodeURI(String(path).replace(/^\//, ''));
+        if (!name) name = path.split('/').pop();
+        var safeUrl = escHtml(url);
+        var safeName = escHtml(name);
+        if (window.isImagePath(path)) {
+            return '<img src="' + safeUrl + '" alt="' + safeName + '" loading="lazy" class="attach-thumb"'
+                 + ' title="点击查看大图" style="cursor:zoom-in" onclick="openLightbox(this.src, this.alt)">';
+        }
+        return '<a href="' + safeUrl + '" target="_blank" download="' + safeName + '">📎 ' + safeName + '</a>';
+    };
+    var box = null;
+    function ensure() {
+        if (box) return;
+        box = document.getElementById('imgLightbox');
+        box.addEventListener('click', function (e) { if (e.target === box) closeLightbox(); });
+        document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeLightbox(); });
+    }
+    window.openLightbox = function (src, name) {
+        ensure();
+        document.getElementById('imgLightboxImg').src = src;
+        box.querySelector('.lb-name').textContent = name || '';
+        var dl = document.getElementById('imgLightboxDl');
+        dl.href = src; dl.setAttribute('download', name || '');
+        box.style.display = 'flex';
+    };
+    window.closeLightbox = function () {
+        if (!box) return;
+        box.style.display = 'none';
+        document.getElementById('imgLightboxImg').src = '';
+    };
+})();
+</script>
 <?php else: ?>
 <!-- AJAX partial content -->
 <page-title-text style="display:none"><?= $pageTitle ?> - <?= $siteDisplayName ?></page-title-text>
@@ -304,6 +375,9 @@ function changePassword(e) {
 <?php // AJAX 导航不会渲染顶部资料表单，这里补一个全局令牌，保证列表页 AJAX 操作可用 ?>
 <input type="hidden" name="_csrf_token" id="globalCsrfToken" value="<?= csrf_token() ?>">
 <?php
+// AJAX 分支同样渲染全局 flash（2026-11-14）：AJAX 导航加载的目标页面若带未消费的 flash 也能立即显示，
+// 与整页分支共用 flash_show()（读即清，两边只会消费到一次）
+flash_show();
 // AJAX路径也加载授权提醒
 if (file_exists(__DIR__ . '/license.php') && function_exists('license_get_alert')) {
     $_licenseAlertAjax = license_get_alert();

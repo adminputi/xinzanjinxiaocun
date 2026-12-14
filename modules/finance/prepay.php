@@ -7,7 +7,10 @@ run_migrations();
 $pdo = getDB();
 
 $custId = intval($_GET['customer_id'] ?? 0);
-$customers = get_options('customers', 'id', 'name', 'status=1');
+// 数据范围（2026-11-25 统一）：未勾 sales_view_all 只看自己客户的预收款
+$seeAllPrepay = check_sales_all();
+$customers = $seeAllPrepay ? get_options('customers', 'id', 'name', 'status=1')
+    : get_options('customers', 'id', 'name', [['status','=',1],['owner_id','=',get_user_id()]]);
 
 /**
  * 预收款的本质：客户名下还没认领到订单的那部分收款。
@@ -16,6 +19,7 @@ $customers = get_options('customers', 'id', 'name', 'status=1');
  *   order_id>0            → 已被抵扣到某张订单上（订单已收里）
  *   amount<0（退款红冲）  → 这部分钱已经退回客户了
  * 所以「来龙去脉」不需要第二套账，把这三类行都列出来就是完整流水。
+ * 数据范围：JOIN customers 按客户归属过滤（全量角色不加条件）
  */
 $summarySql = "SELECT a.customer_id,
         COALESCE(SUM(CASE WHEN a.amount>0 AND a.order_id=0 THEN a.amount END),0) AS pool,
@@ -23,7 +27,9 @@ $summarySql = "SELECT a.customer_id,
         COALESCE(SUM(CASE WHEN a.amount<0 THEN a.amount END),0) AS refunded
     FROM receipt_allocations a
     JOIN receipts r ON r.id = a.receipt_id
-    WHERE r.status='confirmed'
+    LEFT JOIN customers cc ON cc.id = a.customer_id
+    WHERE r.status='confirmed'"
+    . ($seeAllPrepay ? '' : " AND cc.owner_id = " . intval(get_user_id())) . "
     GROUP BY a.customer_id";
 
 $summary = [];
@@ -38,6 +44,13 @@ foreach ($pdo->query($summarySql)->fetchAll() as $r) {
 // 明细：只查被选中客户
 $rows = [];
 if ($custId > 0) {
+    // 流水详情先做归属校验：受限角色不能看别人的客户预收流水（防手敲 customer_id 绕过列表）
+    if (!$seeAllPrepay) {
+        $st = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+        $st->execute([$custId]);
+        $ownerIdPrepay = intval($st->fetchColumn());
+        if ($ownerIdPrepay !== intval(get_user_id())) { die('无权限查看该客户的预收款'); }
+    }
     $st = $pdo->prepare("SELECT a.id, a.order_id, a.amount, a.remark AS alloc_remark, a.created_at, a.refund_of,
             r.bill_no, r.receipt_date, r.purpose, r.pay_method, r.remark AS receipt_remark,
             o.bill_no AS order_no
@@ -97,8 +110,8 @@ foreach ($summary as $v) { $totalPool += $v['pool']; }
             <?php if ($rows): foreach ($rows as $a): ?>
             <tr<?= $a['amount'] < 0 ? ' style="color:var(--danger)"' : '' ?>>
                 <td><?= htmlspecialchars($a['bill_no']) ?></td>
-                <td><?= htmlspecialchars($a['receipt_date'] ?? '-') ?></td>
-                <td><?= htmlspecialchars($a['purpose'] ?? '') ?></td>
+                <td><?= format_datetime_short($a['receipt_date']) ?: '-' ?></td>
+                <td><?= htmlspecialchars(receipt_purpose_label($a['purpose'] ?? '')) ?></td>
                 <td><strong><?= $a['amount'] < 0 ? '-' : '' ?>¥<?= format_money(abs($a['amount'])) ?></strong></td>
                 <td>
                     <?php if ($a['amount'] < 0): ?>

@@ -6,25 +6,47 @@ if (isset($_GET['export']) && $_GET['export'] === 'xlsx') {
     // 导出归入「查看」范畴：能看商品就能导出，未登录/无查看权限的会被拦截
     require_permission('product_view');
     require_once __DIR__ . '/../../includes/xlsx_helper.php';
+    require_once __DIR__ . '/../../includes/migration.php';
     $pdo = getDB();
+    run_migrations(); // 导出 SQL 里用到 sort_order，必须先确保字段存在
     // 跟随列表页当前的查询条件导出（与页面列表看到的一致，仍只导出启用商品）
+    // 价格列按权限剔除（2026-11-25）：页面看不到的，导出表格里也不能出现
     $filter = build_product_filter();
-    $sql = "SELECT p.sku, p.name, c.name as category, p.spec, u.name as unit, p.purchase_price, p.sale_price, COALESCE(inv.qty,0) as stock
+    $canPP = can_view_purchase_price();
+    $canSP = can_view_sale_price();
+    $selPrice = ($canPP ? ',p.purchase_price' : '') . ($canSP ? ',p.sale_price' : '');
+    $countStmt = $pdo->prepare("SELECT COUNT(*) FROM products p WHERE p.status=1" . $filter['cond']);
+    $countStmt->execute($filter['params']);
+    assert_export_limit($countStmt->fetchColumn(), '商品');
+
+    $sql = "SELECT p.sku, p.name, c.name as category, p.spec, u.name as unit" . $selPrice . ", COALESCE(inv.qty,0) as stock
         FROM products p LEFT JOIN product_categories c ON p.category_id=c.id LEFT JOIN units u ON p.unit_id=u.id
         LEFT JOIN (SELECT product_id, SUM(quantity) as qty FROM inventory GROUP BY product_id) inv ON p.id=inv.product_id
-        WHERE p.status=1" . $filter['cond'] . " ORDER BY p.id";
+        WHERE p.status=1" . $filter['cond'] . " ORDER BY p.sort_order, p.id";
     $stmt = $pdo->prepare($sql);
     $stmt->execute($filter['params']);
     $allProducts = $stmt->fetchAll();
-    $headers = ['SKU编码','商品名称','分类','规格','单位','采购价','销售价','库存'];
-    $rows = array_map(function($r){ return [$r['sku'],$r['name'],$r['category']?:'',$r['spec'],$r['unit']?:'',$r['purchase_price'],$r['sale_price'],$r['stock']]; }, $allProducts);
+    $headers = ['SKU编码','商品名称','分类','规格','单位'];
+    if ($canPP) { $headers[] = '采购价'; }
+    if ($canSP) { $headers[] = '销售价'; }
+    $headers[] = '库存';
+    $rows = array_map(function($r) use ($canPP, $canSP){
+        $row = [$r['sku'],$r['name'],$r['category']?:'',$r['spec'],$r['unit']?:''];
+        if ($canPP) { $row[] = $r['purchase_price']; }
+        if ($canSP) { $row[] = $r['sale_price']; }
+        $row[] = $r['stock'];
+        return $row;
+    }, $allProducts);
     xlsx_export($headers, $rows, 'products_' . date('Ymd') . '.xlsx');
 }
 
 require_once __DIR__ . '/../../includes/header.php';
+require_once __DIR__ . '/../../includes/migration.php';
 require_permission('product_view');
 
 $pdo = getDB();
+// 确保 products.sort_order 已存在，否则列表/导出会直接报 Unknown column
+run_migrations();
 $page = max(1, intval($_GET['page'] ?? 1));
 // 查询条件（与 xlsx 导出、产品目录 PDF 共用，保证导出范围 = 当前筛选结果）
 $filter = build_product_filter();
@@ -49,7 +71,7 @@ $sql = "SELECT p.*, c.name as category_name, u.name as unit_name,
     FROM products p
     LEFT JOIN product_categories c ON p.category_id=c.id
     LEFT JOIN units u ON p.unit_id=u.id
-    $where ORDER BY p.id DESC LIMIT $offset, $perPage";
+    $where ORDER BY p.sort_order, p.id LIMIT $offset, $perPage";
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $list = $stmt->fetchAll();
@@ -74,9 +96,9 @@ if ($lastSku) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     $action = $_POST['action'] ?? '';
-    // 新增/修改商品需要 product_edit 权限（默认只有管理员拥有），后端必须校验，防止绕过按钮直接提交
-    if (in_array($action, ['save', 'delete']) && !check_permission('product_edit')) {
-        $error = '无权限：只有管理员或被授权的角色才能新增/修改/删除商品';
+    // 新增/修改/删除/调序都需要 product_edit 权限（默认只有管理员拥有），后端必须校验，防止绕过按钮直接提交
+    if (in_array($action, ['save', 'delete', 'sort']) && !check_permission('product_edit')) {
+        $error = '无权限：只有管理员或被授权的角色才能新增/修改/删除/调整商品排序';
         $action = '';
     }
     if ($action === 'save') {
@@ -112,16 +134,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 add_log(get_user_id(), 'update', 'product', "修改商品: {$data['name']}");
             } else {
                 $status = intval($_POST['status'] ?? 1);
-                $stmt = $pdo->prepare("INSERT INTO products (sku,name,category_id,unit_id,spec,barcode,purchase_price,sale_price,min_stock,max_stock,remark,description,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-                $stmt->execute([$data['sku'],$data['name'],$data['category_id'],$data['unit_id'],$data['spec'],$data['barcode'],$data['purchase_price'],$data['sale_price'],$data['min_stock'],$data['max_stock'],$data['remark'],$data['description'],$status,date('Y-m-d H:i:s')]);
+                // 新商品排到最后：排序号取当前最大值 +1，符合「后续添加的默认放最后」
+                $nextSort = intval($pdo->query("SELECT COALESCE(MAX(sort_order),0) FROM products")->fetchColumn()) + 1;
+                $stmt = $pdo->prepare("INSERT INTO products (sku,name,category_id,unit_id,spec,barcode,purchase_price,sale_price,min_stock,max_stock,remark,description,status,sort_order,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                $stmt->execute([$data['sku'],$data['name'],$data['category_id'],$data['unit_id'],$data['spec'],$data['barcode'],$data['purchase_price'],$data['sale_price'],$data['min_stock'],$data['max_stock'],$data['remark'],$data['description'],$status,$nextSort,date('Y-m-d H:i:s')]);
                 add_log(get_user_id(), 'create', 'product', "新增商品: {$data['name']}");
             }
             redirect("list.php?page=$page&search=$search&category_id=$categoryId");
         }
+    } elseif ($action === 'sort') {
+        // 调整排序号：把商品插到全表第 N 位，原第 N 位及之后全部顺移
+        $id = intval($_POST['id'] ?? 0);
+        $toPos = intval($_POST['sort_order'] ?? 0);
+        $backUrl = "list.php?page=$page&search=" . urlencode($search) . "&category_id=$categoryId";
+        if ($id <= 0) {
+            flash_set('商品不存在');
+            redirect($backUrl);
+        }
+        if ($toPos <= 0) {
+            flash_set('排序号必须是大于 0 的整数');
+            redirect($backUrl);
+        }
+        $pdo->beginTransaction();
+        try {
+            $oldStmt = $pdo->prepare("SELECT name, sort_order FROM products WHERE id=?");
+            $oldStmt->execute([$id]);
+            $oldRow = $oldStmt->fetch();
+            if (!$oldRow) throw new Exception('商品不存在或已被删除');
+            $allTotal = intval($pdo->query("SELECT COUNT(*) FROM products")->fetchColumn());
+            // 超出总数就排到最后，不用报错——用户输入 999 通常就是想挪到末尾
+            $toPos = max(1, min($allTotal, $toPos));
+            product_sort_reseat($pdo, $id, $toPos);
+            add_log(get_user_id(), 'sort', 'product', "调整商品排序: {$oldRow['name']} 从第 {$oldRow['sort_order']} 位改为第 {$toPos} 位");
+            $pdo->commit();
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            flash_set('调整排序失败：' . $e->getMessage());
+            redirect($backUrl);
+        }
+        // 回到该商品新位置所在的页（保留当前筛选），用锚点定位并高亮
+        $rankStmt = $pdo->prepare("SELECT COUNT(*) FROM products p $where AND p.sort_order < ?");
+        $rankStmt->execute(array_merge($params, [$toPos]));
+        $rank = intval($rankStmt->fetchColumn()) + 1;
+        $targetPage = max(1, intval(ceil($rank / $perPage)));
+        redirect("list.php?page=$targetPage&search=" . urlencode($search) . "&category_id=$categoryId#p_$id");
     } elseif ($action === 'delete') {
         $id = intval($_POST['id'] ?? 0);
         if ($id > 0 && check_permission('product_edit')) {
-            // 商品被任何单据引用即不可物理删除（历史单据会悬空、报表会失真），改为停用
+            // 只有采购/销售/调拨/盘点等业务单据引用才拦截（历史单据会悬空、报表会失真），改为停用。
+            // 库存调整单与库存流水是内部修正记录，不拦：删商品时随商品一并清理。
             $chk = check_refs($id, [
                 '采购订单'   => "SELECT COUNT(*) FROM purchase_order_items WHERE product_id=?",
                 '采购入库单' => "SELECT COUNT(*) FROM purchase_instock_items WHERE product_id=?",
@@ -132,8 +193,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 '销售退货单' => "SELECT COUNT(*) FROM sales_return_items WHERE product_id=?",
                 '调拨单'     => "SELECT COUNT(*) FROM transfer_items WHERE product_id=?",
                 '盘点单'     => "SELECT COUNT(*) FROM check_items WHERE product_id=?",
-                '库存调整单' => "SELECT COUNT(*) FROM loss_items WHERE product_id=?",
-                '库存记录'   => "SELECT COUNT(*) FROM inventory WHERE product_id=? AND quantity<>0",
             ]);
             if (!$chk['ok']) {
                 flash_set($chk['msg']);
@@ -144,8 +203,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->beginTransaction();
                 try {
                     $pdo->prepare("DELETE FROM product_images WHERE product_id=?")->execute([$id]);
-                    $pdo->prepare("DELETE FROM inventory WHERE product_id=? AND quantity=0")->execute([$id]);
+                    // 库存流水、库存、调整单明细随商品清理（内部修正数据，商品没了就没意义）
+                    $pdo->prepare("DELETE FROM inventory_logs WHERE product_id=?")->execute([$id]);
+                    $pdo->prepare("DELETE FROM inventory WHERE product_id=?")->execute([$id]);
+                    $pdo->prepare("DELETE FROM loss_items WHERE product_id=?")->execute([$id]);
+                    // 明细被清空的调整单没有保留价值，一并删掉（正常单据不允许空明细，不会误伤）
+                    $pdo->prepare("DELETE FROM loss_orders WHERE id NOT IN (SELECT DISTINCT loss_id FROM loss_items)")->execute([$id]);
                     $pdo->prepare("DELETE FROM products WHERE id=?")->execute([$id]);
+                    // 删掉后序号会留空洞，顺手压实成 1..N，保证列表/导出的序号连续
+                    product_sort_reseat($pdo);
                     add_log(get_user_id(), 'delete', 'product', "删除商品: {$pname}(ID:$id)");
                     $pdo->commit();
                     flash_set('商品已删除：' . $pname, 'success');
@@ -193,6 +259,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <?php endif; ?>
 </form>
 
+<?php if ($search || $categoryId): ?>
+<div style="margin:0 0 12px;padding:8px 12px;background:#eef6ff;border:1px solid #c8ddf5;border-radius:6px;font-size:13px;color:#33506b;">
+    <i class="fa-solid fa-circle-info"></i>
+    当前显示的是<b>全局排序号</b>，按分类/关键词筛选后序号可能不连续（例如 1、3、5）。修改某个商品的序号后，其它分类商品的序号会自动顺移。
+</div>
+<?php endif; ?>
+
 <!-- 数据表格 -->
 <div class="card">
     <div class="card-body" style="padding:0;">
@@ -200,13 +273,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <table>
                 <thead>
                     <tr>
-                        <th>图片</th><th>#</th><th>SKU编码</th><th>商品名称</th><th>分类</th><th>规格</th><th>单位</th>
+                        <th>图片</th><th style="width:90px;">排序</th><th>SKU编码</th><th>商品名称</th><th>分类</th><th>规格</th><th>单位</th>
                         <th>采购价</th><th>销售价</th><th>库存</th><th>状态</th><th>操作</th>
                     </tr>
                 </thead>
                 <tbody>
                     <?php if ($list): foreach ($list as $item): ?>
-                    <tr>
+                    <tr id="p_<?= $item['id'] ?>">
                         <td style="width:48px;">
                             <?php if (!empty($item['image'])): ?>
                             <img src="../../<?= htmlspecialchars($item['image']) ?>" style="width:40px;height:40px;object-fit:cover;border-radius:4px;cursor:pointer;" onclick="previewImage('../../<?= htmlspecialchars($item['image']) ?>')" title="点击放大">
@@ -214,14 +287,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <span style="display:inline-block;width:40px;height:40px;background:var(--gray-100);border-radius:4px;text-align:center;line-height:40px;color:var(--gray-400);font-size:16px;"><i class="fa-solid fa-box"></i></span>
                             <?php endif; ?>
                         </td>
-                        <td><?= $item['id'] ?></td>
+                        <td>
+                            <?php if (check_permission('product_edit')): ?>
+                            <input type="number" class="form-control" min="1" step="1" value="<?= intval($item['sort_order']) ?>"
+                                style="width:72px;padding:2px 6px;text-align:center;margin:0 auto;"
+                                title="输入要插入的位置（全局排序号），按回车生效"
+                                onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"
+                                onchange="submitProductSort(<?= $item['id'] ?>, this)">
+                            <?php else: ?>
+                            <?= intval($item['sort_order']) ?>
+                            <?php endif; ?>
+                        </td>
                         <td><?= htmlspecialchars($item['sku']) ?></td>
                         <td><strong><a href="javascript:void(0)" onclick="viewProductDetail(<?= $item['id'] ?>)" style="color:var(--primary);text-decoration:none;"><?= htmlspecialchars($item['name']) ?></a></strong></td>
                         <td><?= htmlspecialchars($item['category_name'] ?? '-') ?></td>
                         <td><?= htmlspecialchars($item['spec'] ?: '-') ?></td>
                         <td><?= htmlspecialchars($item['unit_name'] ?? '-') ?></td>
-                        <td>¥<?= format_money($item['purchase_price']) ?></td>
-                        <td>¥<?= format_money($item['sale_price']) ?></td>
+                        <td><?= can_view_purchase_price() ? '¥' . format_money($item['purchase_price']) : '—' ?></td>
+                        <td><?= can_view_sale_price() ? '¥' . format_money($item['sale_price']) : '—' ?></td>
                         <td>
                             <?php $stock = floatval($item['stock_qty']); ?>
                             <?php if ($item['min_stock'] > 0 && $stock <= $item['min_stock']): ?>
@@ -250,7 +333,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </td>
                     </tr>
                     <?php endforeach; else: ?>
-                    <tr><td colspan="13"><div class="empty-state"><i class="fa-solid fa-box-open"></i><p>暂无商品数据</p></div></td></tr>
+                    <tr><td colspan="12"><div class="empty-state"><i class="fa-solid fa-box-open"></i><p>暂无商品数据</p></div></td></tr>
                     <?php endif; ?>
                 </tbody>
             </table>
@@ -403,7 +486,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
 </div>
 
+<style>
+tr.row-focus { background:#fff7cc !important; }
+</style>
+
 <script>
+// 排序号提交：用动态表单走 POST（和删除一样带 CSRF），成功后整页刷新——
+// 重排会改动全表序号，原地改 DOM 必然对不上
+function submitProductSort(id, input) {
+    var pos = parseInt(input.value, 10);
+    if (!pos || pos < 1) {
+        alert('排序号必须是大于 0 的整数');
+        input.focus();
+        return;
+    }
+    input.disabled = true;
+    var f = document.createElement('form');
+    f.method = 'post';
+    f.style.display = 'none';
+    f.innerHTML = '<input type="hidden" name="_csrf_token" value="' + csrfToken + '">' +
+        '<input type="hidden" name="action" value="sort">' +
+        '<input type="hidden" name="id" value="' + id + '">' +
+        '<input type="hidden" name="sort_order" value="' + pos + '">';
+    document.body.appendChild(f);
+    f.submit();
+}
+
+// 调序后跳回该行所在页，用 #p_ID 锚点定位并短暂高亮
+(function () {
+    if (location.hash.indexOf('#p_') !== 0) return;
+    var row = document.querySelector(location.hash);
+    if (!row) return;
+    row.classList.add('row-focus');
+    row.scrollIntoView({ block: 'center' });
+    setTimeout(function () { row.classList.remove('row-focus'); }, 3000);
+})();
+
 var nextSku = '<?= addslashes($nextSku) ?>';
 var currentEditProductId = 0;
 var csrfToken = '<?= csrf_token() ?>';
@@ -567,8 +685,14 @@ function viewProductDetail(productId) {
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">单位</td><td style="padding:6px 12px;">' + escHtml(p.unit_name || '-') + '</td></tr>';
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">规格</td><td style="padding:6px 12px;">' + escHtml(p.spec || '-') + '</td></tr>';
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">条码</td><td style="padding:6px 12px;">' + escHtml(p.barcode || '-') + '</td></tr>';
-        html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">采购价</td><td style="padding:6px 12px;color:var(--warning);font-weight:500;">&yen;' + Number(p.purchase_price).toFixed(2) + '</td></tr>';
-        html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">销售价</td><td style="padding:6px 12px;color:var(--danger);font-weight:500;">&yen;' + Number(p.sale_price).toFixed(2) + '</td></tr>';
+        // 价格行按服务端下发与否渲染：无权限时 detail.php 不下发对应字段（undefined 隐藏整行），
+        // 前端只负责跟随，不做本地判断——避免权限口径两处维护
+        if (p.purchase_price !== undefined) {
+            html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">采购价</td><td style="padding:6px 12px;color:var(--warning);font-weight:500;">&yen;' + Number(p.purchase_price).toFixed(2) + '</td></tr>';
+        }
+        if (p.sale_price !== undefined) {
+            html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">销售价</td><td style="padding:6px 12px;color:var(--danger);font-weight:500;">&yen;' + Number(p.sale_price).toFixed(2) + '</td></tr>';
+        }
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">当前库存</td><td style="padding:6px 12px;font-weight:500;">';
         var stock = Number(p.stock_qty);
         if (p.min_stock > 0 && stock <= Number(p.min_stock)) {
@@ -580,7 +704,9 @@ function viewProductDetail(productId) {
         }
         html += '</td></tr>';
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">库存预警</td><td style="padding:6px 12px;">最低 ' + Number(p.min_stock).toFixed(0) + ' / 最高 ' + Number(p.max_stock).toFixed(0) + '</td></tr>';
-        html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">库存金额</td><td style="padding:6px 12px;color:var(--primary);font-weight:500;">&yen;' + Number(p.stock_value || 0).toFixed(2) + '</td></tr>';
+        if (p.stock_value !== undefined) {
+            html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">库存金额</td><td style="padding:6px 12px;color:var(--primary);font-weight:500;">&yen;' + Number(p.stock_value).toFixed(2) + '</td></tr>';
+        }
         html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;">状态</td><td style="padding:6px 12px;">' + (p.status == 1 ? '<span class="badge badge-success">启用</span>' : '<span class="badge badge-gray">禁用</span>') + '</td></tr>';
         if (p.description) {
             html += '<tr><td style="padding:6px 12px;color:var(--gray-500);font-size:13px;vertical-align:top;">商品描述</td><td style="padding:6px 12px;word-break:break-word;overflow-wrap:break-word;white-space:pre-wrap;max-width:400px;">' + escHtml(p.description) + '</td></tr>';

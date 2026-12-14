@@ -43,7 +43,11 @@ $perPage = ITEMS_PER_PAGE; $offset = ($page-1)*$perPage;
 $total = 0; $pages = 1; $list = []; $sumAmount = 0.0;
 
 // 收款用途：单独字段，避免拿自由文本的备注去做「定金/尾款」统计
-$purposes = ['deposit'=>'定金','balance'=>'尾款','progress'=>'进度款','other'=>'其他'];
+// 2026-10-23 起由管理员在「收款用途」页维护（receipt_purposes 表），不再写死在代码里。
+// $purposes 只含启用项（用于下拉和保存校验）；$purposesAll 含停用项（用于历史记录显示）——
+// 某用途被停用或删除后，老收款记录仍要能显示当时的名称，不能变成空白
+$purposes    = get_receipt_purposes();
+$purposesAll = get_receipt_purposes(true);
 
 // 查询条件（关键词可命中单号/客户/备注/关联订单）
 $kw = trim($_GET['kw'] ?? '');
@@ -59,8 +63,17 @@ if ($kw !== '') {
 }
 if ($filterCust > 0)     { $where[] = "r.customer_id = ?";  $params[] = $filterCust; }
 if ($dateFrom !== '')    { $where[] = "r.receipt_date >= ?"; $params[] = $dateFrom; }
-if ($dateTo !== '')      { $where[] = "r.receipt_date <= ?"; $params[] = $dateTo; }
+// receipt_date 已改成 DATETIME（精确到分）：若继续写「<= 2026-10-23」，MySQL 会当成
+// 「<= 2026-10-23 00:00:00」，当天带时分的收款会被整批筛掉。所以上界取「次日 0 点」再比较。
+// 不用 DATE(r.receipt_date)<=? —— 那样 idx_date 索引会失效，数据量上来后列表变慢。
+if ($dateTo !== '')      { $where[] = "r.receipt_date < ?"; $params[] = date('Y-m-d', strtotime($dateTo . ' +1 day')); }
 if ($filterPurpose !== '' && isset($purposes[$filterPurpose])) { $where[] = "r.purpose = ?"; $params[] = $filterPurpose; }
+// 数据范围（2026-11-25 统一）：fullFinance 模式原来无任何行级过滤（勾了 finance_receive 就看全公司）。
+// 现按业务线收紧：未勾 sales_view_all 的只看「客户归属本人 OR 本人登记」的收款
+if (!$limitedMode && !check_sales_all()) {
+    $where[] = "(c.owner_id = ? OR r.user_id = ?)";
+    array_push($params, get_user_id(), get_user_id());
+}
 $whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
 
 // 受限模式不查询收款列表，避免把全部客户的收款数据暴露给销售角色
@@ -72,7 +85,7 @@ if (!$limitedMode) {
     $total = intval($row[0]); $sumAmount = floatval($row[1]);
     $pages = max(1, ceil($total/$perPage));
     $st = $pdo->prepare("SELECT r.*, c.name as customer_name, u.real_name as user_name,
-        (SELECT COALESCE(GROUP_CONCAT(CONCAT(COALESCE(o.bill_no,'预收款'), ':', FORMAT(a.amount,2), IF(a.amount<0,'(退款)','')) SEPARATOR '、'), '')
+        (SELECT COALESCE(GROUP_CONCAT(CONCAT(COALESCE(o.bill_no,'预收款'), ':', FORMAT(a.amount,2), IF(a.amount<0,'(退款)',''), IF(a.source='rebate','(返款折让)','')) SEPARATOR '、'), '')
             FROM receipt_allocations a LEFT JOIN sales_orders o ON o.id=a.order_id WHERE a.receipt_id=r.id) as alloc_text
         FROM receipts r LEFT JOIN customers c ON r.customer_id=c.id LEFT JOIN users u ON u.id=r.user_id
         $whereSql ORDER BY r.id DESC LIMIT $offset,$perPage");
@@ -87,10 +100,10 @@ if (!$limitedMode) {
         $receiptDetails[intval($item['id'])] = [
             'bill_no'   => $item['bill_no'],
             'customer'  => $item['customer_name'] ?: '-',
-            'amount'    => format_money($item['amount']),
-            'purpose'   => $purposes[$p] ?? '',
+            'amount'    => format_money($item['amount']) . (floatval($item['rebate_amount'] ?? 0) > 0.005 ? '（另含返款折让 ¥' . format_money($item['rebate_amount']) . '：' . ($item['rebate_reason'] ?? '') . '）' : ''),
+            'purpose'   => receipt_purpose_label($p, $purposesAll),
             'pay_method'=> $payMethods[$item['pay_method']] ?? $item['pay_method'],
-            'date'      => $item['receipt_date'],
+            'date'      => format_datetime_short($item['receipt_date']),
             'status'    => $isCancel ? '已作废' : '有效',
             'alloc'     => $item['alloc_text'] ?: '-',
             'remark'    => $item['remark'] ?: '',
@@ -102,10 +115,11 @@ if (!$limitedMode) {
 
     // 退款弹窗用的数据源：每张有效收款单下还有哪些钱可以退
     $refundMap = [];
+    // 返款折让行（source='rebate'）不是真金白银，不能出现在退款选项里
     $stRef = $pdo->prepare("SELECT a.id, a.order_id, a.amount, o.bill_no AS order_no
         FROM receipt_allocations a
         LEFT JOIN sales_orders o ON o.id=a.order_id
-        WHERE a.receipt_id=? AND a.amount>0 AND a.refund_of=0
+        WHERE a.receipt_id=? AND a.amount>0 AND a.refund_of=0 AND a.source <> 'rebate'
         ORDER BY a.id ASC");
     foreach ($list as $item) {
         if (($item['status'] ?? 'confirmed') === 'cancelled') continue;
@@ -139,7 +153,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
     $amount = floatval($_POST['amount']??0);
     $payMethod = $_POST['pay_method']??'bank';
     if (!isset($payMethods[$payMethod])) { $payMethod = 'bank'; }
-    $receiptDate = $_POST['receipt_date']??date('Y-m-d');
+    // 收款日期已精确到分：datetime-local 提交的是 'YYYY-MM-DDTHH:MM'，统一成 'Y-m-d H:i:s' 落库。
+    // 留空或格式异常时退回当前时间（沿用原来「没填就用今天」的兜底行为）
+    $receiptDateRaw = normalize_datetime_input($_POST['receipt_date'] ?? '');
+    $receiptDate = ($receiptDateRaw !== false && $receiptDateRaw !== null && $receiptDateRaw !== '')
+        ? $receiptDateRaw : date('Y-m-d H:i:s');
     $remark = trim($_POST['remark']??'');
     $purpose = trim($_POST['purpose']??'');
     if (!isset($purposes[$purpose])) { $purpose = ''; }
@@ -158,32 +176,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
         // 本次落到订单上的金额：现金收款时等于收款金额；预收款抵扣时收款金额为 0，
         // 抵扣额由 main_amount 单独携带（此时不新增收款流水，只改挂预收明细）
         $mainAmount  = floatval($_POST['main_amount'] ?? 0);
+        // 返款折让（2026-11-15）：合同/报价对外显示全额，实收=全额−回扣/返点。
+        // 折让部分公司没实际收到钱，但订单按「实收+折让」核销 → 能到「已付全款」。
+        // 两条路径（2026-11-15 方案三：填写权与生效权分离）：
+        //   admin —— 直接填 rebate_amount，立即落折让核销（现状）
+        //   销售  —— 填 rebate_apply_*，只生成「待审申请」，管理员批准后才落账
+        $isAdminHere = (get_user_role() === 'admin');
+        $rebateInput = round(floatval($_POST['rebate_amount'] ?? 0), 2);
+        if ($rebateInput < 0) { $rebateInput = 0.0; }
+        // 折让仅 admin 可直接落账；非 admin 提交必须明确报错（曾静默丢弃导致销售以为填了就生效）
+        if (!$isAdminHere && $rebateInput > 0.005) {
+            $error = '返款折让仅管理员可操作，销售请使用「申请返款折让」（需管理员审批）';
+        }
+        $rebateAmount = ($isAdminHere && $mainSource !== 'prepay') ? $rebateInput : 0.0;
+        $rebateReason = trim((string)($_POST['rebate_reason'] ?? ''));
+        if ($rebateAmount > 0.005 && $mainOrderId <= 0) {
+            // 折让必须挂在订单上（预收池没有折让概念）——报错要在归零之前，否则提示成死代码
+            $error = '返款折让必须指定核销的订单（折让是把订单往付清方向核销，不能进预收款）';
+            $rebateAmount = 0.0;
+        }
+        if ($rebateAmount > 0.005 && $rebateReason === '') {
+            $error = '使用返款折让必须填写理由（如：季度返点、客户回扣）';
+        }
+        // 销售的折让申请（审批流）：金额/理由先记录为 pending，不落核销
+        $rebateApplyAmount = (!$isAdminHere && $mainSource !== 'prepay') ? round(floatval($_POST['rebate_apply_amount'] ?? 0), 2) : 0.0;
+        $rebateApplyReason = trim((string)($_POST['rebate_apply_reason'] ?? ''));
+        if ($rebateApplyAmount < 0) { $rebateApplyAmount = 0.0; }
+        if ($rebateApplyAmount > 0.005) {
+            if ($mainOrderId <= 0) {
+                $error = '申请返款折让必须先选择核销的订单';
+            } elseif ($rebateApplyReason === '') {
+                $error = '申请返款折让必须填写理由（如：季度返点、客户回扣），将由管理员审批';
+            }
+        }
         if ($mainSource === 'prepay') {
             if ($mainOrderId > 0 && $mainAmount > 0.005) {
                 $allocs[] = ['order_id' => $mainOrderId, 'amount' => round($mainAmount, 2), 'source' => 'prepay'];
             }
-        } elseif ($mainAmount > 0.005) {
+        } elseif ($mainAmount > 0.005 || $rebateAmount > 0.005) {
             if ($mainOrderId > 0) {
                 $st = $pdo->prepare("SELECT id, total_amount, COALESCE(received_amount,0) as received_amount FROM sales_orders WHERE id=?");
                 $st->execute([$mainOrderId]);
                 $o = $st->fetch();
                 $balance = $o ? max(0.0, floatval($o['total_amount']) - floatval($o['received_amount'])) : 0.0;
-                if ($mainAmount - $balance > 0.01) {
-                    // 收超了：先把订单收满，多出来的自动进客户预收池，不用手工拆分
-                    if ($balance > 0.005) { $allocs[] = ['order_id' => $mainOrderId, 'amount' => round($balance, 2), 'source' => 'cash']; }
-                    $overflowToPrepay = round($mainAmount - $balance, 2);
+                // ⚠️ main_amount 是 JS 算好的「本次核销总额（实收＋折让）」，现金部分必须扣掉折让——
+                // 曾直接把 main_amount 当现金核销、又单落一条 rebate 行 → 双算 → admin 填折让必报
+                // 「核销合计超过待收」（2026-11-16 线上问题）。现金净额 = main_amount − 折让
+                $cashNet = max(0.0, round($mainAmount - $rebateAmount, 2));
+                // 折让先把订单往付清核销，现金核的是「扣掉折让后的剩余待收」
+                $balAfterRebate = max(0.0, $balance - $rebateAmount);
+                // 折让超额场景不在这里报错——构造阶段在事务外不能 throw，
+                // 正常落核销行后由事务内「核销合计超过待收余额」校验统一拦截
+                if ($cashNet - $balAfterRebate > 0.01) {
+                    // 现金真收超了：折让+现金把订单收满，现金多出的部分自动进客户预收池
+                    if ($balAfterRebate > 0.005) { $allocs[] = ['order_id' => $mainOrderId, 'amount' => round($balAfterRebate, 2), 'source' => 'cash']; }
+                    if ($rebateAmount > 0.005) { $allocs[] = ['order_id' => $mainOrderId, 'amount' => $rebateAmount, 'source' => 'rebate', 'remark' => '返款折让：' . $rebateReason]; }
+                    $overflowToPrepay = round($cashNet - $balAfterRebate, 2);
                     $allocs[] = ['order_id' => 0, 'amount' => $overflowToPrepay, 'source' => 'cash'];
                 } else {
-                    $allocs[] = ['order_id' => $mainOrderId, 'amount' => round($mainAmount, 2), 'source' => 'cash'];
+                    // 订单没收满：现金净额核销，折让单独立一条 rebate 核销行（amount=0+折让=补录折让也走这里）
+                    if ($cashNet > 0.005) { $allocs[] = ['order_id' => $mainOrderId, 'amount' => $cashNet, 'source' => 'cash']; }
+                    if ($rebateAmount > 0.005) { $allocs[] = ['order_id' => $mainOrderId, 'amount' => $rebateAmount, 'source' => 'rebate', 'remark' => '返款折让：' . $rebateReason]; }
                 }
             } else {
-                // 不指定订单：整笔记为该客户的预收款
+                // 不指定订单：整笔记为该客户的预收款（折让被上面拦截，这里只可能全是现金）
                 $allocs[] = ['order_id' => 0, 'amount' => round($mainAmount, 2), 'source' => 'cash'];
             }
         }
     } else {
         // 核销明细：alloc_order_id[] / alloc_amount[] / alloc_source[]
         // order_id=0 表示预收款；source=cash 用本次收款的钱，source=prepay 用客户名下的预收款抵扣
+        // 高级模式暂不支持折让（多订单分摊时折让归属不明确）——明确报错而不是静默忽略
+        if ($rebateAmount > 0.005) { $error = '多订单核销模式暂不支持返款折让，请改用单订单收款并填写折让'; }
         $allocOrderIds = $_POST['alloc_order_id'] ?? [];
         $allocAmounts  = $_POST['alloc_amount'] ?? [];
         $allocSources  = $_POST['alloc_source'] ?? [];
@@ -207,22 +271,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
         $st->execute([$customerId]);
         $custOwnerOk = intval($st->fetchColumn()) === intval(get_user_id());
     }
-    // 按资金来源分账：cash=本次收到的钱，prepay=客户名下的预收款
-    $cashAllocs = []; $prepayAllocs = [];
+    // 按资金来源分账：cash=本次收到的钱，prepay=客户名下的预收款，rebate=返款折让（不占实收）
+    $cashAllocs = []; $prepayAllocs = []; $rebateAllocs = [];
     foreach ($allocs as $a) {
         if (($a['source'] ?? 'cash') === 'prepay') { $prepayAllocs[] = $a; }
+        elseif (($a['source'] ?? 'cash') === 'rebate') { $rebateAllocs[] = $a; }
         else { $cashAllocs[] = $a; }
     }
-    $cashTotal = 0.0; $prepayTotal = 0.0;
+    $cashTotal = 0.0; $prepayTotal = 0.0; $rebateTotal = 0.0;
     foreach ($cashAllocs   as $a) { $cashTotal   += $a['amount']; }
     foreach ($prepayAllocs as $a) { $prepayTotal += $a['amount']; }
+    foreach ($rebateAllocs as $a) { $rebateTotal += $a['amount']; }
     $prepayAvailable = get_customer_prepay($customerId);
+    if ($rebateTotal > 0.005 && $rebateReason === '') { $rebateReason = trim((string)($_POST['rebate_reason'] ?? '')); }
+    if ($rebateTotal > 0.005 && $rebateReason === '') { $error = '使用返款折让必须填写理由（如：季度返点、客户回扣）'; }
 
     if ($customerId <= 0) { $error = '请选择客户'; }
     elseif ($limitedMode && !$custOwnerOk) { $error = '无权限：该客户不属于您，无法登记收款'; }
     elseif ($amount < 0) { $error = '收款金额不能为负数'; }
-    // 一笔钱都没有的新业务不允许提交；但「本次不收款、只用预收款抵扣订单」是合法场景
-    elseif ($amount <= 0 && $prepayTotal <= 0.01) { $error = '请填写收款金额，或选择用预收款抵扣订单'; }
+    // 一笔钱都没有的新业务不允许提交；但「只用预收款抵扣订单」「只补录折让」是合法场景
+    elseif ($amount <= 0 && $prepayTotal <= 0.01 && $rebateTotal <= 0.01) { $error = '请填写收款金额，或选择用预收款抵扣订单'; }
     elseif ($cashTotal - $amount > 0.01) {
         $error = '本次收款核销合计 ¥' . format_money($cashTotal) . ' 超过收款金额 ¥' . format_money($amount);
     } elseif ($prepayTotal - $prepayAvailable > 0.01) {
@@ -251,8 +319,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
             }
 
             $billNo = '';
-            if ($amount > 0) {
-                $billNo = generate_bill_no('SK');
+            // 实收 0 但只有折让（补录折让）也要建单，否则折让核销行无处挂（会静默丢失）
+            if ($amount > 0 || $rebateTotal > 0.005) {
+                $billNo = generate_bill_no($amount > 0 ? 'SK' : 'ZK');
                 // 本次收款中未分配的差额记为预收款（order_id=0）
                 $rest = round($amount - $cashTotal, 2);
                 if ($rest > 0.01) { $cashAllocs[] = ['order_id' => 0, 'amount' => $rest]; }
@@ -260,14 +329,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
                 $firstOrderId = 0;
                 foreach ($cashAllocs as $a) { if ($a['order_id'] > 0 && $firstOrderId === 0) { $firstOrderId = $a['order_id']; } }
 
-                $st = $pdo->prepare("INSERT INTO receipts (bill_no,customer_id,amount,pay_method,receipt_date,related_bill_no,purpose,remark,user_id,created_at,order_id,status)
-                    VALUES (?,?,?,?,?,?,?,?,?,NOW(),?,'confirmed')");
-                $st->execute([$billNo,$customerId,$amount,$payMethod,$receiptDate,$relatedBillNo,$purpose,$remark,get_user_id(), $firstOrderId]);
+                $st = $pdo->prepare("INSERT INTO receipts (bill_no,customer_id,amount,pay_method,receipt_date,related_bill_no,purpose,remark,user_id,created_at,order_id,status,rebate_amount,rebate_reason)
+                    VALUES (?,?,?,?,?,?,?,?,?,NOW(),?,'confirmed',?,?)");
+                $st->execute([$billNo,$customerId,$amount,$payMethod,$receiptDate,$relatedBillNo,$purpose,$remark,get_user_id(), $firstOrderId, $rebateTotal, $rebateReason]);
                 $receiptId = $pdo->lastInsertId();
 
                 foreach ($cashAllocs as $a) {
-                    $pdo->prepare("INSERT INTO receipt_allocations (receipt_id,customer_id,order_id,amount,remark,user_id,created_at) VALUES (?,?,?,?,?,?,NOW())")
+                    $pdo->prepare("INSERT INTO receipt_allocations (receipt_id,customer_id,order_id,amount,remark,user_id,created_at,source) VALUES (?,?,?,?,?,?,NOW(),'cash')")
                         ->execute([$receiptId,$customerId,$a['order_id'],$a['amount'],$remark,get_user_id()]);
+                    if ($a['order_id'] > 0) { sync_order_received($a['order_id']); }
+                }
+                // 返款折让核销行（2026-11-15）：计入订单已收（sync 按 allocation 合计），
+                // 但不是真金白银——receipts.rebate_amount 是汇总台账
+                foreach ($rebateAllocs as $a) {
+                    $pdo->prepare("INSERT INTO receipt_allocations (receipt_id,customer_id,order_id,amount,remark,user_id,created_at,source) VALUES (?,?,?,?,?,?,NOW(),'rebate')")
+                        ->execute([$receiptId,$customerId,$a['order_id'],$a['amount'],'返款折让：' . $rebateReason,get_user_id()]);
                     if ($a['order_id'] > 0) { sync_order_received($a['order_id']); }
                 }
             }
@@ -280,12 +356,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
             $logParts = [];
             if ($billNo !== '') { $logParts[] = "收款: $billNo ¥$amount（核销 " . count($cashAllocs) . " 项）"; }
             if ($prepayTotal > 0.01) { $logParts[] = '预收款核销订单 ¥' . round($prepayTotal, 2); }
+            if ($rebateTotal > 0.01) { $logParts[] = '返款折让 ¥' . round($rebateTotal, 2) . '（' . $rebateReason . '）'; }
+            // 销售的折让申请（2026-11-15 方案三）：只记 pending，不落核销；批准时才生成折让核销
+            $rebateApplyId = 0;
+            if ($rebateApplyAmount > 0.005 && $mainOrderId > 0) {
+                $pdo->prepare("INSERT INTO receipt_rebate_applies (receipt_id,customer_id,order_id,amount,reason,status,apply_user_id,created_at)
+                    VALUES (?,?,?,?,?,'pending',?,NOW())")
+                    ->execute([$receiptId ?? 0, $customerId, $mainOrderId, $rebateApplyAmount, $rebateApplyReason, get_user_id()]);
+                $rebateApplyId = intval($pdo->lastInsertId());
+                $logParts[] = '折让申请 ¥' . round($rebateApplyAmount, 2) . '（' . $rebateApplyReason . '）待审批';
+            }
             add_log(get_user_id(), 'create', 'receipt', implode('；', $logParts));
             $pdo->commit();
 
             $msgParts = [];
             if ($billNo !== '') { $msgParts[] = '收款已登记：' . $billNo; }
             if ($prepayTotal > 0.01) { $msgParts[] = '预收款核销订单 ¥' . format_money($prepayTotal); }
+            if ($rebateTotal > 0.01) { $msgParts[] = '含返款折让 ¥' . format_money($rebateTotal) . '（' . $rebateReason . '）'; }
+            if ($rebateApplyId > 0) { $msgParts[] = '返款折让申请（¥' . format_money($rebateApplyAmount) . '）已提交，等待管理员审批，批准后订单才会按折让核销'; }
             if ($overflowToPrepay > 0.01) { $msgParts[] = '超出订单待收的 ¥' . format_money($overflowToPrepay) . ' 已自动记为该客户的预收款'; }
             flash_set(implode('；', $msgParts), 'success');
             // 受限模式登记完直接回来源页（订单/出库单详情）
@@ -297,6 +385,83 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'save') 
             $error = $e->getMessage() ?: '保存失败，请稍后重试';
         }
     }
+}
+
+// ==================== 返款折让申请审批（2026-11-15 方案三，仅 admin） ====================
+// 批准：可改金额/理由，生成一张 amount=0 的折让收款单（ZK 前缀）承载 source='rebate' 核销行，
+//       订单已收金额这时才加上折让；驳回：只留记录，订单维持差额
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'approve_rebate') {
+    csrf_verify();
+    if (get_user_role() !== 'admin') die('无权限：折让审批仅管理员可操作');
+    $applyId = intval($_POST['apply_id'] ?? 0);
+    $okAmount = round(floatval($_POST['approve_amount'] ?? 0), 2);
+    $okReason = trim((string)($_POST['approve_reason'] ?? ''));
+    $stA = $pdo->prepare("SELECT * FROM receipt_rebate_applies WHERE id=?");
+    $stA->execute([$applyId]);
+    $apply = $stA->fetch();
+    if (!$apply) {
+        flash_set('折让申请不存在');
+    } elseif (($apply['status'] ?? '') !== 'pending') {
+        flash_set('该申请已处理过，无需重复审批');
+    } elseif ($okAmount <= 0.005) {
+        flash_set('批准金额必须大于 0（要拒绝请用「驳回」）');
+    } elseif ($okReason === '') {
+        flash_set('批准时必须填写折让理由');
+    } else {
+        $pdo->beginTransaction();
+        try {
+            // 订单待收校验：批准金额不能超过订单剩余待收（多笔申请/直接折让叠加时防超）
+            $stO = $pdo->prepare("SELECT bill_no, total_amount, COALESCE(received_amount,0) AS received_amount FROM sales_orders WHERE id=?");
+            $stO->execute([intval($apply['order_id'])]);
+            $oApp = $stO->fetch();
+            if (!$oApp) { throw new Exception('折让申请指向的订单不存在'); }
+            $appBalance = floatval($oApp['total_amount']) - floatval($oApp['received_amount']);
+            if ($okAmount - $appBalance > 0.01) {
+                throw new Exception('订单 ' . $oApp['bill_no'] . ' 待收余额 ¥' . format_money($appBalance) . '，批准折让 ¥' . format_money($okAmount) . ' 超过待收');
+            }
+            // 生成折让收款单（amount=0，不进现金统计；rebate_amount 记台账）
+            $zkNo = generate_bill_no('ZK');
+            $pdo->prepare("INSERT INTO receipts (bill_no,customer_id,amount,pay_method,receipt_date,related_bill_no,purpose,remark,user_id,created_at,order_id,status,rebate_amount,rebate_reason)
+                VALUES (?,?,0,'other',NOW(),?,'other',?,?,NOW(),?,'confirmed',?,?)")
+                ->execute([$zkNo, $apply['customer_id'], $oApp['bill_no'], '返款折让（申请批准）', get_user_id(), $apply['order_id'], $okAmount, $okReason]);
+            $zkId = intval($pdo->lastInsertId());
+            $pdo->prepare("INSERT INTO receipt_allocations (receipt_id,customer_id,order_id,amount,remark,user_id,created_at,source) VALUES (?,?,?,?,?,?,NOW(),'rebate')")
+                ->execute([$zkId, $apply['customer_id'], $apply['order_id'], $okAmount, '返款折让（申请批准）：' . $okReason, get_user_id()]);
+            sync_order_received(intval($apply['order_id']));
+            $pdo->prepare("UPDATE receipt_rebate_applies SET status='approved', approve_amount=?, approve_reason=?, rebate_receipt_id=?, approve_user_id=?, approved_at=NOW() WHERE id=?")
+                ->execute([$okAmount, $okReason, $zkId, get_user_id(), $applyId]);
+            add_log(get_user_id(), 'approve', 'receipt_rebate_apply', "批准折让申请 #$applyId：订单 {$oApp['bill_no']} 折让 ¥$okAmount（$okReason），折让单 $zkNo");
+            $pdo->commit();
+            flash_set('已批准折让 ¥' . format_money($okAmount) . '（折让单 ' . $zkNo . '），订单收款状态已同步', 'success');
+        } catch (Exception $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            error_log('Rebate approve error: '.$e->getMessage());
+            flash_set('批准失败：' . $e->getMessage());
+        }
+    }
+    redirect('receive.php');
+}
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'reject_rebate') {
+    csrf_verify();
+    if (get_user_role() !== 'admin') die('无权限：折让审批仅管理员可操作');
+    $applyId = intval($_POST['apply_id'] ?? 0);
+    $rejRemark = trim((string)($_POST['reject_remark'] ?? ''));
+    $stA = $pdo->prepare("SELECT id, status FROM receipt_rebate_applies WHERE id=?");
+    $stA->execute([$applyId]);
+    $apply = $stA->fetch();
+    if (!$apply) {
+        flash_set('折让申请不存在');
+    } elseif (($apply['status'] ?? '') !== 'pending') {
+        flash_set('该申请已处理过，无需重复审批');
+    } elseif ($rejRemark === '') {
+        flash_set('驳回必须填写原因（申请人需要知道为什么）');
+    } else {
+        $pdo->prepare("UPDATE receipt_rebate_applies SET status='rejected', approve_remark=?, approve_user_id=?, approved_at=NOW() WHERE id=?")
+            ->execute([$rejRemark, get_user_id(), $applyId]);
+        add_log(get_user_id(), 'reject', 'receipt_rebate_apply', "驳回折让申请 #$applyId：$rejRemark");
+        flash_set('已驳回折让申请', 'success');
+    }
+    redirect('receive.php');
 }
 
 // ==================== 收款单作废（不物理删除，自动回冲订单已收金额） ====================
@@ -380,15 +545,98 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'refund'
         <?php if ($limitedMode && $backUrl !== ''): ?>
         <a class="btn btn-outline" href="<?=htmlspecialchars(site_url($backUrl))?>"><i class="fa-solid fa-arrow-left"></i> 返回</a>
         <?php endif; ?>
+        <?php if (!$limitedMode && get_user_role() === 'admin'): ?>
+        <a class="btn btn-outline" href="receive_purpose.php"><i class="fa-solid fa-tags"></i> 收款用途</a>
+        <?php endif; ?>
         <button class="btn btn-primary" onclick="resetRecForm();openModal('recModal')"><i class="fa-solid fa-plus"></i> 新增收款</button>
     </div>
 </div>
 <?php if (isset($error)): ?><div class="alert alert-danger"><?=htmlspecialchars($error)?></div><?php endif; ?>
 
+<?php if (!$limitedMode && get_user_role() === 'admin'):
+// 待审折让申请（2026-11-15 方案三）：销售提交的回扣/返点申请，批准（可改金额/理由）才落账
+$stRba = $pdo->prepare("SELECT a.*, c.name AS customer_name, o.bill_no AS order_no, u.real_name AS apply_name
+    FROM receipt_rebate_applies a
+    LEFT JOIN customers c ON c.id=a.customer_id
+    LEFT JOIN sales_orders o ON o.id=a.order_id
+    LEFT JOIN users u ON u.id=a.apply_user_id
+    WHERE a.status='pending' ORDER BY a.id ASC");
+$stRba->execute();
+$pendingApplies = $stRba->fetchAll();
+?>
+<?php if ($pendingApplies): ?>
+<div class="card" style="border:1px solid var(--warning,#f59e0b55);">
+    <div class="card-header"><h3 class="card-title"><i class="fa-solid fa-hourglass-half" style="color:var(--warning)"></i> 待审返款折让申请（<?=count($pendingApplies)?>）</h3></div>
+    <div class="card-body" style="padding:0;"><div class="table-container">
+    <table>
+    <thead><tr><th>申请时间</th><th>客户</th><th>订单</th><th>申请金额</th><th>申请理由</th><th>申请人</th><th style="min-width:340px;">审批操作</th></tr></thead>
+    <tbody>
+    <?php foreach ($pendingApplies as $pa): ?>
+    <tr>
+        <td><?=format_datetime_short($pa['created_at'])?></td>
+        <td><?=htmlspecialchars($pa['customer_name'] ?: '-')?></td>
+        <td><strong><?=htmlspecialchars($pa['order_no'] ?: ('订单#'.$pa['order_id']))?></strong></td>
+        <td style="color:var(--warning);font-weight:bold;">¥<?=format_money($pa['amount'])?></td>
+        <td style="max-width:200px;"><?=htmlspecialchars($pa['reason'])?></td>
+        <td><?=htmlspecialchars($pa['apply_name'] ?: '-')?></td>
+        <td>
+            <form method="post" style="display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;" onsubmit="return confirm('批准该折让申请？\n批准后将生成折让核销，订单收款状态立即同步。')">
+                <?= csrf_field() ?><input type="hidden" name="action" value="approve_rebate"><input type="hidden" name="apply_id" value="<?=intval($pa['id'])?>">
+                <input type="number" step="0.01" min="0.01" name="approve_amount" value="<?=htmlspecialchars(number_format(floatval($pa['amount']), 2, '.', ''))?>" class="form-control" style="width:110px;" title="批准金额（可改）" required>
+                <input type="text" name="approve_reason" value="<?=htmlspecialchars($pa['reason'])?>" class="form-control" style="width:150px;" title="批准理由（可改）" required>
+                <button type="submit" class="btn btn-sm btn-primary">批准</button>
+            </form>
+            <form method="post" style="display:inline-flex;gap:6px;align-items:center;" onsubmit="var r=prompt('驳回原因（必填）：');if(r===null)return false;if(!r.trim()){alert('驳回必须填写原因');return false;}this.querySelector('[name=reject_remark]').value=r.trim();return true;">
+                <?= csrf_field() ?><input type="hidden" name="action" value="reject_rebate"><input type="hidden" name="apply_id" value="<?=intval($pa['id'])?>"><input type="hidden" name="reject_remark" value="">
+                <button type="submit" class="btn btn-sm btn-outline" style="color:var(--danger);">驳回</button>
+            </form>
+        </td>
+    </tr>
+    <?php endforeach; ?>
+    </tbody>
+    </table></div></div>
+</div>
+<?php endif; ?>
+<?php endif; ?>
+
 <?php if ($limitedMode): ?>
 <div class="card"><div class="card-body" style="font-size:13px;color:var(--gray-600);">
     您当前为<strong>销售收款登记</strong>模式：可为自己负责的客户登记收款，款项核销到对应销售订单；收款记录列表与作废由「收款记录」权限管理。
 </div></div>
+<?php
+// 折让申请进度（2026-11-16）：销售提交申请后原本只在管理员端可见进度，申请人自己看不到，
+// 会以为"填了没反应"。这里展示本人最近 8 条申请的状态与驳回原因
+$stMyRba = $pdo->prepare("SELECT a.*, o.bill_no AS order_no
+    FROM receipt_rebate_applies a
+    LEFT JOIN sales_orders o ON o.id=a.order_id
+    WHERE a.apply_user_id=? ORDER BY a.id DESC LIMIT 8");
+$stMyRba->execute([get_user_id()]);
+$myRebates = $stMyRba->fetchAll();
+if ($myRebates): ?>
+<div class="card" style="margin-top:12px;">
+    <div class="card-header"><h3 class="card-title"><i class="fa-solid fa-hourglass-half"></i> 我的返款折让申请</h3></div>
+    <div class="card-body" style="padding:0;"><div class="table-container">
+    <table>
+    <thead><tr><th>申请时间</th><th>订单</th><th>金额</th><th>理由</th><th>状态</th><th>审批结果</th></tr></thead>
+    <tbody>
+    <?php foreach ($myRebates as $mr): $mrSt = $mr['status']; ?>
+    <tr>
+        <td><?=format_datetime_short($mr['created_at'])?></td>
+        <td><strong><?=htmlspecialchars($mr['order_no'] ?: ('订单#'.$mr['order_id']))?></strong></td>
+        <td>¥<?=format_money($mr['amount'])?></td>
+        <td><?=htmlspecialchars($mr['reason'])?></td>
+        <td><span class="badge badge-<?=$mrSt==='pending'?'warning':($mrSt==='approved'?'success':'gray')?>"><?=$mrSt==='pending'?'待审批':($mrSt==='approved'?'已批准':'已驳回')?></span></td>
+        <td style="font-size:12px;color:var(--gray-600);">
+            <?php if ($mrSt === 'approved'): ?>批准 ¥<?=format_money($mr['approve_amount'])?>（折让单已生效，订单已按折让核销）
+            <?php elseif ($mrSt === 'rejected'): ?><?=htmlspecialchars($mr['approve_remark'] ?: '已驳回')?>
+            <?php else: ?>等待管理员审批，批准后订单才会按折让核销<?php endif; ?>
+        </td>
+    </tr>
+    <?php endforeach; ?>
+    </tbody>
+    </table></div></div>
+</div>
+<?php endif; ?>
 <?php else: ?>
 <form class="filter-bar" method="get">
     <div class="search-box"><i class="fa-solid fa-search"></i><input type="text" name="kw" class="form-control" placeholder="单号/客户/备注/订单号" value="<?=htmlspecialchars($kw)?>"></div>
@@ -414,12 +662,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'refund'
 <?php if ($list): foreach ($list as $item): $isCancel = (($item['status'] ?? 'confirmed') === 'cancelled'); ?>
 <tr<?= $isCancel ? ' style="opacity:.6;text-decoration:line-through;"' : '' ?>>
     <td><strong><?=$item['bill_no']?></strong></td>
-    <td><?=htmlspecialchars($item['customer_name']?:'-')?></td>
-    <td style="color:var(--success);font-weight:bold;">¥<?=format_money($item['amount'])?></td>
-    <td><?php $p = $item['purpose'] ?? ''; if ($p !== '' && isset($purposes[$p])): ?><span class="badge badge-<?= $p==='deposit'?'warning':($p==='balance'?'info':'gray') ?>"><?=$purposes[$p]?></span><?php else: ?><span style="color:var(--gray-500);">—</span><?php endif; ?></td>
+    <td><?=customer_link($item['customer_id'] ?? 0, $item['customer_name'])?></td>
+    <td style="color:var(--success);font-weight:bold;">¥<?=format_money($item['amount'])?><?php if (floatval($item['rebate_amount'] ?? 0) > 0.005): ?><div style="font-size:11px;color:var(--warning);font-weight:normal;">＋返款折让 ¥<?=format_money($item['rebate_amount'])?></div><?php endif; ?></td>
+    <td><?php $p = $item['purpose'] ?? ''; $pLabel = receipt_purpose_label($p, $purposesAll); if ($pLabel !== ''): ?><span class="badge badge-<?= $p==='deposit'?'warning':($p==='balance'?'info':'gray') ?>"><?=htmlspecialchars($pLabel)?></span><?php else: ?><span style="color:var(--gray-500);">—</span><?php endif; ?></td>
     <td style="font-size:12px;"><?=htmlspecialchars($item['alloc_text']?:'-')?></td>
     <td><?=$payMethods[$item['pay_method']]??$item['pay_method']?></td>
-    <td><?=$item['receipt_date']?></td>
+    <td><?=format_datetime_short($item['receipt_date'])?></td>
     <td><?php if ($isCancel): ?><span class="badge badge-gray">已作废</span><?php else: ?><span class="badge badge-success">有效</span><?php endif; ?></td>
     <td style="max-width:180px;"><div style="white-space:pre-line;word-break:break-all;"><?=htmlspecialchars($item['remark']?:'-')?></div><?php if ($isCancel && $item['cancel_reason']): ?><br><small style="color:var(--danger)">作废：<?=htmlspecialchars($item['cancel_reason'])?></small><?php endif; ?></td>
     <td style="white-space:nowrap;">
@@ -473,6 +721,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'refund'
         <input type="number" step="0.01" min="0" name="amount" id="recAmount" class="form-control" oninput="refreshRecSummary()" placeholder="0.00">
         <div id="recAmountHint" style="font-size:12px;color:var(--gray-600);margin-top:4px;"></div>
     </div>
+    <?php if (get_user_role() === 'admin'): ?>
+    <?php // 返款折让（2026-11-15）：仅 admin 直接生效。合同/报价对外显示全额，实收=全额−回扣/返点，
+          // 折让部分把订单往付清方向核销（订单能显示已付全款），现金统计按实收不受虚增 ?>
+    <div class="form-group" id="recRebateWrap">
+        <label class="form-label">返款折让（选填，仅管理员）</label>
+        <input type="number" step="0.01" min="0" name="rebate_amount" id="recRebateAmount" class="form-control" oninput="refreshRecSummary()" placeholder="0.00">
+        <input type="text" name="rebate_reason" id="recRebateReason" class="form-control" style="margin-top:6px;" maxlength="200" placeholder="折让理由（填了折让则必填）：如 季度返点、客户回扣">
+        <div style="font-size:12px;color:var(--gray-600);margin-top:4px;">客户实付之外、按约定返还给客户的金额（回扣/返点）。订单按「实收＋折让」核销，可以显示「已付全款」；合同/报价等单据不受影响仍显示全额。</div>
+    </div>
+    <?php else: ?>
+    <?php // 折让申请（2026-11-15 方案三）：销售可申请但不落账，管理员批准（可改金额/理由）后生效 ?>
+    <div class="form-group" id="recRebateApplyWrap">
+        <label class="form-label">申请返款折让（选填，需管理员审批）</label>
+        <input type="number" step="0.01" min="0" name="rebate_apply_amount" id="recRebateApplyAmount" class="form-control" oninput="refreshRecSummary()" placeholder="0.00">
+        <input type="text" name="rebate_apply_reason" id="recRebateApplyReason" class="form-control" style="margin-top:6px;" maxlength="200" placeholder="申请理由（填了申请则必填）：如 季度返点、客户回扣">
+        <div style="font-size:12px;color:var(--gray-600);margin-top:4px;">如订单含回扣/返点，在登记实收的同时提交折让申请。申请提交后由管理员审批（可调整金额），批准后订单才按「实收＋折让」核销为已付全款；审批前不影响账面。</div>
+    </div>
+    <?php endif; ?>
     <div id="prepayHint" style="font-size:12px;color:var(--gray-600);margin:0 0 10px;"></div>
     <div class="form-group"><label class="form-label">收款用途</label>
         <select name="purpose" class="form-control">
@@ -483,7 +749,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action']??'') === 'refund'
     <div class="form-group"><label class="form-label">收款方式</label>
         <select name="pay_method" class="form-control"><?php foreach($payMethods as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
     </div>
-    <div class="form-group"><label class="form-label">收款日期</label><input type="date" name="receipt_date" class="form-control" value="<?=date('Y-m-d')?>"></div>
+    <div class="form-group"><label class="form-label">收款日期</label><input type="datetime-local" name="receipt_date" class="form-control" value="<?=date('Y-m-d\TH:i')?>"><small style="color:var(--gray-500);">默认当前时间（时区取自系统设置），可手动修改</small></div>
     <div class="form-group"><label class="form-label">备注</label><textarea name="remark" class="form-control" rows="2" placeholder="如：定金、第二次付款、尾款等"></textarea></div>
 
     <details id="recAdvanced" style="margin-top:6px;border-top:1px solid var(--gray-200);padding-top:8px;">
@@ -816,18 +1082,26 @@ function refreshRecSummary(){
         mainAmtEl.value = amount.toFixed(2);
         html = '本次收款 <strong>¥' + amount.toFixed(2) + '</strong> 全部记为该客户的预收款，不冲抵任何订单。';
     } else if (o) {
-        mainAmtEl.value = amount.toFixed(2);
+        // 返款折让：核销额 = 实收 + 折让（折让是公司按约定返还的部分，订单照样往付清核销）
+        var rebateEl = document.getElementById('recRebateAmount');
+        var rebate = rebateEl ? (parseFloat(rebateEl.value) || 0) : 0;
+        if (rebate < 0) rebate = 0;
+        mainAmtEl.value = (amount + rebate).toFixed(2);
         var bal = Math.max(0, parseFloat(o.balance) || 0);
-        if (amount <= 0.005) {
+        if (amount <= 0.005 && rebate <= 0.005) {
             html = '订单 ' + o.bill_no + '：订单金额 ¥' + (parseFloat(o.total_amount)||0).toFixed(2)
                  + ' ｜ 已收 ¥' + (parseFloat(o.received_amount)||0).toFixed(2)
                  + ' ｜ 待收 <strong style="color:var(--warning)">¥' + bal.toFixed(2) + '</strong>。';
-        } else if (amount - bal > 0.01) {
-            html = '订单 ' + o.bill_no + ' 待收 ¥' + bal.toFixed(2) + '，本次收 <strong>¥' + amount.toFixed(2) + '</strong>：'
-                 + '其中 ¥' + bal.toFixed(2) + ' 收满订单，超出 <strong style="color:var(--warning)">¥' + (amount - bal).toFixed(2) + '</strong> 自动记为预收款。';
+        } else if (amount + rebate - bal > 0.01) {
+            // 与服务端口径一致：折让先把订单往付清核销，现金核「扣掉折让后的剩余待收」，多出的现金才转预收
+            var overflow = amount + rebate - bal;
+            html = '订单 ' + o.bill_no + ' 待收 ¥' + bal.toFixed(2) + '，本次核销 <strong>¥' + (amount + rebate).toFixed(2) + '</strong>'
+                 + (rebate > 0.005 ? '（实收 ¥' + amount.toFixed(2) + ' ＋ 返款折让 ¥' + rebate.toFixed(2) + '）' : '')
+                 + '：订单收满，超出的现金 <strong style="color:var(--warning)">¥' + overflow.toFixed(2) + '</strong> 自动记为预收款。';
         } else {
-            html = '订单 ' + o.bill_no + '：本次收 <strong>¥' + amount.toFixed(2) + '</strong>，'
-                 + '收款后仍待收 <strong style="color:var(--warning)">¥' + Math.max(0, bal - amount).toFixed(2) + '</strong>。';
+            html = '订单 ' + o.bill_no + '：本次核销 <strong>¥' + (amount + rebate).toFixed(2) + '</strong>'
+                 + (rebate > 0.005 ? '（实收 ¥' + amount.toFixed(2) + ' ＋ 返款折让 <strong style="color:var(--warning)">¥' + rebate.toFixed(2) + '</strong>）' : '')
+                 + '，收款后仍待收 <strong style="color:var(--warning)">¥' + Math.max(0, bal - amount - rebate).toFixed(2) + '</strong>。';
         }
     } else {
         mainAmtEl.value = amount.toFixed(2);

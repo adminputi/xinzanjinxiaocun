@@ -12,6 +12,16 @@ header('Content-Type: application/json; charset=utf-8');
 $available = 0.00;
 $customerId = intval($_GET['customer_id'] ?? 0);
 if ($customerId > 0) {
+    if (!check_permission('finance_receive') && !check_permission('sales_receive')) {
+        json_response(false, '无权限：需要收款记录或销售收款登记权限');
+    }
+    $pdo = getDB();
+    $st = $pdo->prepare("SELECT owner_id FROM customers WHERE id=?");
+    $st->execute([$customerId]);
+    $owner = $st->fetchColumn();
+    if ($owner === false || !crm_customer_owner_ok($owner)) {
+        json_response(false, '无权限：只能查询自己归属客户的预收款');
+    }
     $available = get_customer_prepay($customerId);
 }
 
